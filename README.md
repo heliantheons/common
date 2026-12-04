@@ -6,6 +6,7 @@ The platform-facing packages are intentionally flat:
 
 - `log`: independent `log/slog` JSON loggers with trace/span correlation.
 - `metric`: independent Prometheus registries and safe custom metric helpers.
+- `eventing`: config-driven CloudEvents v1.0 publisher for Knative Eventing Brokers.
 
 Applications write logs to stdout and expose Prometheus metrics. They do not
 configure an OTLP endpoint; Alloy/Beyla owns collection and trace export.
