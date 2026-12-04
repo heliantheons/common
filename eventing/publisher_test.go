@@ -21,7 +21,7 @@ func TestConfigLoadAndValidate(t *testing.T) {
 
 	cfg := LoadConfig(c, "urn:heliantheon:aegis:challenge")
 	if cfg.Enabled() {
-		t.Fatal("expected Enabled() = false when broker-url is unset")
+		t.Fatal("expected Enabled() = false when endpoint is unset")
 	}
 	if cfg.Source != "urn:heliantheon:aegis:challenge" || cfg.Timeout != DefaultTimeout {
 		t.Fatalf("unexpected defaults: %#v", cfg)
@@ -30,10 +30,10 @@ func TestConfigLoadAndValidate(t *testing.T) {
 		t.Fatalf("optional Validate() should pass when unset, got %v", err)
 	}
 	if err := cfg.ValidateRequired(); err == nil {
-		t.Fatal("ValidateRequired() should fail when broker-url is empty")
+		t.Fatal("ValidateRequired() should fail when endpoint is empty")
 	}
 
-	v.Set("eventing.broker-url", "https://events.heliannuuthus.com/v1/events")
+	v.Set("eventing.endpoint", "http://event-bus.eventing.svc.cluster.local:8080/v1/events")
 	v.Set("eventing.source", "urn:heliantheon:custom")
 	v.Set("eventing.timeout", "3s")
 
@@ -54,8 +54,8 @@ func TestConfigLoadAndValidate(t *testing.T) {
 		"https://user:pass@events.heliannuuthus.com/v1/events",
 		"https://events.heliannuuthus.com/v1/events#frag",
 	} {
-		if err := ValidateBrokerURL(bad); err == nil {
-			t.Fatalf("ValidateBrokerURL(%q) expected error, got nil", bad)
+		if err := ValidateEndpoint(bad); err == nil {
+			t.Fatalf("ValidateEndpoint(%q) expected error, got nil", bad)
 		}
 	}
 }
@@ -75,7 +75,7 @@ func TestNewFromConfigReturnsNoopWhenUnconfigured(t *testing.T) {
 	pub.PublishAsync(t.Context(), NewEvent("com.heliantheon.test.v1", "s1", nil))
 }
 
-func TestHTTPPublisherPublishSync(t *testing.T) {
+func TestClientPublishSync(t *testing.T) {
 	type captured struct {
 		contentType string
 		event       Event
@@ -95,7 +95,7 @@ func TestHTTPPublisherPublishSync(t *testing.T) {
 	defer srv.Close()
 
 	v := viper.New()
-	v.Set("eventing.broker-url", srv.URL)
+	v.Set("eventing.endpoint", srv.URL)
 	pub, err := NewFromConfig(&baseconfig.Cfg{Viper: v}, "urn:heliantheon:aegis:challenge")
 	if err != nil {
 		t.Fatalf("NewFromConfig() error = %v", err)
@@ -121,21 +121,21 @@ func TestHTTPPublisherPublishSync(t *testing.T) {
 	}
 }
 
-func TestHTTPPublisherRejectsRedirectAndNon2xx(t *testing.T) {
+func TestClientRejectsRedirectAndNon2xx(t *testing.T) {
 	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "https://evil.example/steal", http.StatusFound)
 	}))
 	defer redirectSrv.Close()
 
-	pub, err := NewPublisher(Config{
-		BrokerURL: redirectSrv.URL,
-		Source:    "urn:heliantheon:test",
-		Timeout:   2 * time.Second,
+	client, err := New(Config{
+		Endpoint: redirectSrv.URL,
+		Source:   "urn:heliantheon:test",
+		Timeout:  2 * time.Second,
 	})
 	if err != nil {
-		t.Fatalf("NewPublisher() error = %v", err)
+		t.Fatalf("New() error = %v", err)
 	}
-	if err := pub.Publish(t.Context(), NewEvent("com.heliantheon.test.v1", "s1", nil)); err == nil || !strings.Contains(err.Error(), "redirects") {
+	if err := client.Publish(t.Context(), NewEvent("com.heliantheon.test.v1", "s1", nil)); err == nil || !strings.Contains(err.Error(), "redirects") {
 		t.Fatalf("expected redirect error, got %v", err)
 	}
 
@@ -144,20 +144,20 @@ func TestHTTPPublisherRejectsRedirectAndNon2xx(t *testing.T) {
 	}))
 	defer errSrv.Close()
 
-	pub2, err := NewPublisher(Config{
-		BrokerURL: errSrv.URL,
-		Source:    "urn:heliantheon:test",
-		Timeout:   2 * time.Second,
+	client2, err := New(Config{
+		Endpoint: errSrv.URL,
+		Source:   "urn:heliantheon:test",
+		Timeout:  2 * time.Second,
 	})
 	if err != nil {
-		t.Fatalf("NewPublisher() error = %v", err)
+		t.Fatalf("New() error = %v", err)
 	}
-	if err := pub2.Publish(t.Context(), NewEvent("com.heliantheon.test.v1", "s1", nil)); err == nil || !strings.Contains(err.Error(), "502") {
+	if err := client2.Publish(t.Context(), NewEvent("com.heliantheon.test.v1", "s1", nil)); err == nil || !strings.Contains(err.Error(), "502") {
 		t.Fatalf("expected 502 error, got %v", err)
 	}
 }
 
-func TestHTTPPublisherPublishAsyncDetachesCancelAndReportsErrors(t *testing.T) {
+func TestClientPublishAsyncDetachesCancelAndReportsErrors(t *testing.T) {
 	received := make(chan Event, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var ev Event
@@ -177,19 +177,19 @@ func TestHTTPPublisherPublishAsyncDetachesCancelAndReportsErrors(t *testing.T) {
 	}
 	defer pool.Release()
 
-	pub, err := NewPublisher(Config{
-		BrokerURL: srv.URL,
-		Source:    "urn:heliantheon:test",
-		Timeout:   2 * time.Second,
+	client, err := New(Config{
+		Endpoint: srv.URL,
+		Source:   "urn:heliantheon:test",
+		Timeout:  2 * time.Second,
 	}, WithPool(pool))
 	if err != nil {
-		t.Fatalf("NewPublisher() error = %v", err)
+		t.Fatalf("New() error = %v", err)
 	}
 
 	canceledCtx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	pub.PublishAsync(canceledCtx, NewEvent("com.heliantheon.test.async.v1", "sub-1", map[string]string{"k": "v"}))
+	client.PublishAsync(canceledCtx, NewEvent("com.heliantheon.test.async.v1", "sub-1", map[string]string{"k": "v"}))
 
 	select {
 	case ev := <-received:
@@ -201,17 +201,17 @@ func TestHTTPPublisherPublishAsyncDetachesCancelAndReportsErrors(t *testing.T) {
 	}
 
 	errCh := make(chan error, 1)
-	errPub, err := NewPublisher(Config{
-		BrokerURL: srv.URL,
-		Source:    "urn:heliantheon:test",
-		Timeout:   2 * time.Second,
+	errClient, err := New(Config{
+		Endpoint: srv.URL,
+		Source:   "urn:heliantheon:test",
+		Timeout:  2 * time.Second,
 	}, WithErrorHandler(func(_ Event, pubErr error) {
 		errCh <- pubErr
 	}))
 	if err != nil {
-		t.Fatalf("NewPublisher() error = %v", err)
+		t.Fatalf("New() error = %v", err)
 	}
-	errPub.PublishAsync(t.Context(), Event{})
+	errClient.PublishAsync(t.Context(), Event{})
 
 	select {
 	case gotErr := <-errCh:
