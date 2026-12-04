@@ -1,17 +1,16 @@
 package eventing
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"strings"
 	"time"
 
+	cloudevents "github.com/cloudevents/sdk-go/v2"
+	cehttp "github.com/cloudevents/sdk-go/v2/protocol/http"
 	"github.com/google/uuid"
 
 	"github.com/heliantheon/common/async"
@@ -19,14 +18,13 @@ import (
 )
 
 const (
-	maxResponseBytes = 8 * 1024
-	dialTimeout      = 5 * time.Second
-	dialKeepAlive    = 30 * time.Second
+	dialTimeout   = 5 * time.Second
+	dialKeepAlive = 30 * time.Second
 )
 
 // Publisher CloudEvents 发布器接口
 type Publisher interface {
-	// Publish 同步向事件入口发送事件，直到收到 2xx 响应。
+	// Publish 同步向事件入口发送事件，直到收到 2xx ACK 响应。
 	Publish(ctx context.Context, event Event) error
 	// PublishAsync 异步向事件入口发送事件，不阻塞调用方。
 	PublishAsync(ctx context.Context, event Event)
@@ -78,14 +76,13 @@ func (*NoopPublisher) Publish(context.Context, Event) error {
 // PublishAsync 空实现，不做任何操作。
 func (*NoopPublisher) PublishAsync(context.Context, Event) {}
 
-// Client CloudEvents v1.0 HTTP 事件发布客户端
+// Client 基于官方 CloudEvents Go SDK v2 的事件发布客户端
 type Client struct {
-	endpoint   string
-	source     string
-	timeout    time.Duration
-	httpClient *http.Client
-	pool       *async.Pool
-	onError    func(Event, error)
+	source   string
+	timeout  time.Duration
+	ceClient cloudevents.Client
+	pool     *async.Pool
+	onError  func(Event, error)
 }
 
 // New 根据 Config 创建事件发布客户端（要求配置有效的 Endpoint）。
@@ -115,13 +112,24 @@ func New(cfg Config, opts ...Option) (*Client, error) {
 		}
 	}
 
+	protocol, err := cehttp.New(
+		cehttp.WithTarget(strings.TrimSpace(cfg.Endpoint)),
+		cehttp.WithClient(*httpClient),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("eventing: create cloudevents HTTP protocol: %w", err)
+	}
+	ceClient, err := cloudevents.NewClient(protocol)
+	if err != nil {
+		return nil, fmt.Errorf("eventing: create cloudevents client: %w", err)
+	}
+
 	return &Client{
-		endpoint:   strings.TrimSpace(cfg.Endpoint),
-		source:     strings.TrimSpace(cfg.Source),
-		timeout:    timeout,
-		httpClient: httpClient,
-		pool:       o.pool,
-		onError:    o.onError,
+		source:   strings.TrimSpace(cfg.Source),
+		timeout:  timeout,
+		ceClient: ceClient,
+		pool:     o.pool,
+		onError:  o.onError,
 	}, nil
 }
 
@@ -141,7 +149,7 @@ func (c *Client) Publish(ctx context.Context, event Event) error {
 	if err != nil {
 		return err
 	}
-	return c.post(ctx, normalized)
+	return c.send(ctx, normalized)
 }
 
 // PublishAsync 异步发送事件，使用 context.WithoutCancel 避免随上游 HTTP 请求结束被取消。
@@ -158,7 +166,7 @@ func (c *Client) PublishAsync(ctx context.Context, event Event) {
 	run := func() {
 		pubCtx, cancel := context.WithTimeout(baseCtx, c.timeout)
 		defer cancel()
-		if pubErr := c.post(pubCtx, normalized); pubErr != nil && c.onError != nil {
+		if pubErr := c.send(pubCtx, normalized); pubErr != nil && c.onError != nil {
 			c.onError(normalized, pubErr)
 		}
 	}
@@ -171,57 +179,44 @@ func (c *Client) PublishAsync(ctx context.Context, event Event) {
 }
 
 func (c *Client) normalizeEvent(event Event) (Event, error) {
-	event.Type = strings.TrimSpace(event.Type)
-	if event.Type == "" {
+	if event.Context == nil {
 		return Event{}, errors.New("eventing: event type is required")
 	}
-	event.Source = strings.TrimSpace(event.Source)
-	if event.Source == "" {
-		event.Source = c.source
+	ev := event.Clone()
+	if strings.TrimSpace(ev.SpecVersion()) == "" {
+		ev.SetSpecVersion(SpecVersionV1)
 	}
-	if event.Source == "" {
+	eventType := strings.TrimSpace(ev.Type())
+	if eventType == "" {
+		return Event{}, errors.New("eventing: event type is required")
+	}
+	ev.SetType(eventType)
+
+	source := strings.TrimSpace(ev.Source())
+	if source == "" {
+		source = c.source
+	}
+	if source == "" {
 		return Event{}, errors.New("eventing: event source is required")
 	}
-	if strings.TrimSpace(event.SpecVersion) == "" {
-		event.SpecVersion = SpecVersionV1
+	ev.SetSource(source)
+
+	if strings.TrimSpace(ev.ID()) == "" {
+		ev.SetID(uuid.NewString())
 	}
-	if strings.TrimSpace(event.ID) == "" {
-		event.ID = uuid.NewString()
+	if ev.Time().IsZero() {
+		ev.SetTime(time.Now().UTC())
 	}
-	if strings.TrimSpace(event.Time) == "" {
-		event.Time = time.Now().UTC().Format(time.RFC3339Nano)
+	if err := ev.Validate(); err != nil {
+		return Event{}, fmt.Errorf("eventing: invalid cloud event: %w", err)
 	}
-	if strings.TrimSpace(event.DataContentType) == "" {
-		event.DataContentType = ContentTypeJSON
-	}
-	return event, nil
+	return ev, nil
 }
 
-func (c *Client) post(ctx context.Context, event Event) error {
-	payload, err := json.Marshal(event)
-	if err != nil {
-		return fmt.Errorf("eventing: marshal cloud event: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return fmt.Errorf("eventing: build request: %w", err)
-	}
-	req.Header.Set("Content-Type", ContentTypeCloudEvents)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("eventing: post cloud event: %w", err)
-	}
-	defer func() {
-		resp.Body.Close()
-	}()
-
-	if _, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBytes)); drainErr != nil {
-		return fmt.Errorf("eventing: read response: %w", drainErr)
-	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("eventing: endpoint returned HTTP %d", resp.StatusCode)
+func (c *Client) send(ctx context.Context, event Event) error {
+	result := c.ceClient.Send(cloudevents.WithEncodingStructured(ctx), event)
+	if !cloudevents.IsACK(result) {
+		return fmt.Errorf("eventing: send cloud event: %w", result)
 	}
 	return nil
 }

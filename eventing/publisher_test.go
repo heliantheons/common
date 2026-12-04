@@ -2,13 +2,13 @@ package eventing
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/spf13/viper"
 
 	"github.com/heliantheon/common/async"
@@ -69,10 +69,14 @@ func TestNewFromConfigReturnsNoopWhenUnconfigured(t *testing.T) {
 	if _, ok := pub.(*NoopPublisher); !ok {
 		t.Fatalf("expected *NoopPublisher, got %T", pub)
 	}
-	if err := pub.Publish(t.Context(), NewEvent("com.heliantheon.test.v1", "s1", nil)); err != nil {
+	ev, err := NewEvent("com.heliantheon.test.v1", "s1", nil)
+	if err != nil {
+		t.Fatalf("NewEvent() error = %v", err)
+	}
+	if err := pub.Publish(t.Context(), ev); err != nil {
 		t.Fatalf("NoopPublisher.Publish() error = %v", err)
 	}
-	pub.PublishAsync(t.Context(), NewEvent("com.heliantheon.test.v1", "s1", nil))
+	pub.PublishAsync(t.Context(), ev)
 }
 
 func TestClientPublishSync(t *testing.T) {
@@ -83,13 +87,13 @@ func TestClientPublishSync(t *testing.T) {
 	received := make(chan captured, 1)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var ev Event
-		if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+		ev, err := cloudevents.NewEventFromHTTPRequest(r)
+		if err != nil {
 			t.Errorf("decode event: %v", err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		received <- captured{contentType: r.Header.Get("Content-Type"), event: ev}
+		received <- captured{contentType: r.Header.Get("Content-Type"), event: *ev}
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	defer srv.Close()
@@ -101,9 +105,12 @@ func TestClientPublishSync(t *testing.T) {
 		t.Fatalf("NewFromConfig() error = %v", err)
 	}
 
-	ev := NewEvent("com.heliantheon.aegis.challenge.initiated.v1", "ch-1", map[string]any{
+	ev, err := NewEvent("com.heliantheon.aegis.challenge.initiated.v1", "ch-1", map[string]any{
 		"channel": "user@example.com",
 	})
+	if err != nil {
+		t.Fatalf("NewEvent() error = %v", err)
+	}
 	if err := pub.Publish(t.Context(), ev); err != nil {
 		t.Fatalf("Publish() error = %v", err)
 	}
@@ -112,12 +119,15 @@ func TestClientPublishSync(t *testing.T) {
 	if got.contentType != ContentTypeCloudEvents {
 		t.Fatalf("Content-Type = %q, want %q", got.contentType, ContentTypeCloudEvents)
 	}
-	if got.event.SpecVersion != SpecVersionV1 || got.event.Source != "urn:heliantheon:aegis:challenge" || got.event.Subject != "ch-1" || got.event.ID == "" {
-		t.Fatalf("unexpected envelope: %#v", got.event)
+	if got.event.SpecVersion() != SpecVersionV1 || got.event.Source() != "urn:heliantheon:aegis:challenge" || got.event.Subject() != "ch-1" || got.event.ID() == "" {
+		t.Fatalf("unexpected envelope: %s", got.event.String())
 	}
-	dataMap, ok := got.event.Data.(map[string]any)
-	if !ok || dataMap["channel"] != "user@example.com" {
-		t.Fatalf("unexpected data: %#v", got.event.Data)
+	var dataMap map[string]any
+	if err := got.event.DataAs(&dataMap); err != nil {
+		t.Fatalf("DataAs() error = %v", err)
+	}
+	if dataMap["channel"] != "user@example.com" {
+		t.Fatalf("unexpected data: %#v", dataMap)
 	}
 }
 
@@ -135,7 +145,11 @@ func TestClientRejectsRedirectAndNon2xx(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	if err := client.Publish(t.Context(), NewEvent("com.heliantheon.test.v1", "s1", nil)); err == nil || !strings.Contains(err.Error(), "redirects") {
+	ev, err := NewEvent("com.heliantheon.test.v1", "s1", nil)
+	if err != nil {
+		t.Fatalf("NewEvent() error = %v", err)
+	}
+	if err := client.Publish(t.Context(), ev); err == nil || !strings.Contains(err.Error(), "redirects") {
 		t.Fatalf("expected redirect error, got %v", err)
 	}
 
@@ -152,7 +166,7 @@ func TestClientRejectsRedirectAndNon2xx(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	if err := client2.Publish(t.Context(), NewEvent("com.heliantheon.test.v1", "s1", nil)); err == nil || !strings.Contains(err.Error(), "502") {
+	if err := client2.Publish(t.Context(), ev); err == nil || !strings.Contains(err.Error(), "502") {
 		t.Fatalf("expected 502 error, got %v", err)
 	}
 }
@@ -160,13 +174,13 @@ func TestClientRejectsRedirectAndNon2xx(t *testing.T) {
 func TestClientPublishAsyncDetachesCancelAndReportsErrors(t *testing.T) {
 	received := make(chan Event, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var ev Event
-		if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+		ev, err := cloudevents.NewEventFromHTTPRequest(r)
+		if err != nil {
 			t.Errorf("decode event: %v", err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		received <- ev
+		received <- *ev
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	defer srv.Close()
@@ -189,12 +203,16 @@ func TestClientPublishAsyncDetachesCancelAndReportsErrors(t *testing.T) {
 	canceledCtx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	client.PublishAsync(canceledCtx, NewEvent("com.heliantheon.test.async.v1", "sub-1", map[string]string{"k": "v"}))
+	asyncEv, err := NewEvent("com.heliantheon.test.async.v1", "sub-1", map[string]string{"k": "v"})
+	if err != nil {
+		t.Fatalf("NewEvent() error = %v", err)
+	}
+	client.PublishAsync(canceledCtx, asyncEv)
 
 	select {
 	case ev := <-received:
-		if ev.Type != "com.heliantheon.test.async.v1" || ev.Subject != "sub-1" {
-			t.Fatalf("unexpected async event: %#v", ev)
+		if ev.Type() != "com.heliantheon.test.async.v1" || ev.Subject() != "sub-1" {
+			t.Fatalf("unexpected async event: %s", ev.String())
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for async event")
