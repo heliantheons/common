@@ -148,13 +148,13 @@ formatters:
   settings:
     goimports:
       local-prefixes:
-        - github.com/heliantheon/common
+        - github.com/heliantheons/common
 
     gci:
       sections:
         - standard
         - default
-        - prefix(github.com/heliantheon/common)
+        - prefix(github.com/heliantheons/common)
       custom-order: true
 
   exclusions:

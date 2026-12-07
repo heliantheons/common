@@ -5,7 +5,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
-	"github.com/heliantheon/common/metric"
+	"github.com/heliantheons/common/metric"
 )
 
 func TestRegistryIsIndependentAndAddsResourceLabels(t *testing.T) {

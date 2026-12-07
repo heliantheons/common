@@ -11,8 +11,8 @@ import (
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/spf13/viper"
 
-	"github.com/heliantheon/common/async"
-	baseconfig "github.com/heliantheon/common/config"
+	"github.com/heliantheons/common/async"
+	baseconfig "github.com/heliantheons/common/config"
 )
 
 func TestConfigLoadAndValidate(t *testing.T) {

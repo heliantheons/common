@@ -1,4 +1,4 @@
-module github.com/heliantheon/common
+module github.com/heliantheons/common
 
 go 1.26
 

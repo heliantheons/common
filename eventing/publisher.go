@@ -13,8 +13,8 @@ import (
 	cehttp "github.com/cloudevents/sdk-go/v2/protocol/http"
 	"github.com/google/uuid"
 
-	"github.com/heliantheon/common/async"
-	baseconfig "github.com/heliantheon/common/config"
+	"github.com/heliantheons/common/async"
+	baseconfig "github.com/heliantheons/common/config"
 )
 
 const (
