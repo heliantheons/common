@@ -1,6 +1,6 @@
 // Package logger preserves the legacy Zap-based logging API.
 //
-// Deprecated: new services should use github.com/heliantheon/common/log.
+// Deprecated: new services should use github.com/heliantheons/common/log.
 package logger
 
 import (

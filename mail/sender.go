@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/heliantheon/common/mail/templates"
+	"github.com/heliantheons/common/mail/templates"
 )
 
 // Sender 邮件发送器

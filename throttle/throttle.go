@@ -12,8 +12,8 @@ import (
 	"sort"
 	"time"
 
-	"github.com/heliantheon/common/helpers"
-	"github.com/heliantheon/common/redis"
+	"github.com/heliantheons/common/helpers"
+	"github.com/heliantheons/common/redis"
 )
 
 // peekScript 多窗口只读检查（不写入）

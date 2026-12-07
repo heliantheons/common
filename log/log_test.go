@@ -8,7 +8,7 @@ import (
 
 	"go.opentelemetry.io/otel/trace"
 
-	commonlog "github.com/heliantheon/common/log"
+	commonlog "github.com/heliantheons/common/log"
 )
 
 func TestNewWritesResourceAndTraceFields(t *testing.T) {

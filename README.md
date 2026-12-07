@@ -11,7 +11,7 @@ The platform-facing packages are intentionally flat:
 Applications write logs to stdout and expose Prometheus metrics. They do not
 configure an OTLP endpoint; Alloy/Beyla owns collection and trace export.
 
-Authentication-specific code belongs in [`aegis-go`](https://github.com/heliantheon/aegis-go). Hermes gRPC contracts live in [`hermes`](https://github.com/heliantheon/hermes) under `proto/v1`.
+Authentication-specific code belongs in [`aegis-go`](https://github.com/heliantheons/aegis-go). Hermes gRPC contracts live in [`hermes`](https://github.com/heliantheons/hermes) under `proto/v1`.
 
 ## Mail transport
 
@@ -23,13 +23,13 @@ server identity.
 ## Install
 
 ```bash
-go get github.com/heliantheon/common/pagination
+go get github.com/heliantheons/common/pagination
 ```
 
 Import the package you need directly:
 
 ```go
-import "github.com/heliantheon/common/pagination"
+import "github.com/heliantheons/common/pagination"
 ```
 
 ## Development

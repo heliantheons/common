@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	baseconfig "github.com/heliantheon/common/config"
+	baseconfig "github.com/heliantheons/common/config"
 )
 
 const (

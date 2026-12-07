@@ -10,7 +10,7 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/heliantheon/common/throttle"
+	"github.com/heliantheons/common/throttle"
 )
 
 // ACAction 访问控制决策

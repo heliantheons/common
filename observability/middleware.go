@@ -12,7 +12,7 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc/stats"
 
-	"github.com/heliantheon/common/logger"
+	"github.com/heliantheons/common/logger"
 )
 
 // TraceIDHeader exposes the server trace identifier without exposing tracing
