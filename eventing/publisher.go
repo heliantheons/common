@@ -30,13 +30,17 @@ type Publisher interface {
 	PublishAsync(ctx context.Context, event Event)
 }
 
+// TokenProvider 动态获取发送事件所需的 Bearer 访问令牌（例如 Aegis SAT）。
+type TokenProvider func(ctx context.Context) (string, error)
+
 // Option 客户端可选配置
 type Option func(*clientOptions)
 
 type clientOptions struct {
-	httpClient *http.Client
-	pool       *async.Pool
-	onError    func(Event, error)
+	httpClient    *http.Client
+	pool          *async.Pool
+	onError       func(Event, error)
+	tokenProvider TokenProvider
 }
 
 // WithHTTPClient 注入自定义 HTTP 客户端（用于测试或自定义 TLS/Transport）。
@@ -57,6 +61,13 @@ func WithPool(pool *async.Pool) Option {
 func WithErrorHandler(fn func(Event, error)) Option {
 	return func(o *clientOptions) {
 		o.onError = fn
+	}
+}
+
+// WithTokenProvider 注入 Bearer 访问令牌提供器，每次请求自动附带 Authorization 头。
+func WithTokenProvider(fn TokenProvider) Option {
+	return func(o *clientOptions) {
+		o.tokenProvider = fn
 	}
 }
 
@@ -103,15 +114,27 @@ func New(cfg Config, opts ...Option) (*Client, error) {
 		}
 	}
 
-	httpClient := o.httpClient
-	if httpClient == nil {
+	var httpClient *http.Client
+	if o.httpClient != nil {
+		copied := *o.httpClient
+		httpClient = &copied
+	} else {
 		var err error
 		httpClient, err = defaultHTTPClient(timeout)
 		if err != nil {
 			return nil, err
 		}
 	}
-
+	if o.tokenProvider != nil {
+		base := httpClient.Transport
+		if base == nil {
+			base = http.DefaultTransport
+		}
+		httpClient.Transport = &bearerRoundTripper{
+			base:     base,
+			provider: o.tokenProvider,
+		}
+	}
 	protocol, err := cehttp.New(
 		cehttp.WithTarget(strings.TrimSpace(cfg.Endpoint)),
 		cehttp.WithClient(*httpClient),
@@ -239,4 +262,23 @@ func defaultHTTPClient(timeout time.Duration) (*http.Client, error) {
 			return errors.New("eventing: redirects are not allowed")
 		},
 	}, nil
+}
+
+type bearerRoundTripper struct {
+	base     http.RoundTripper
+	provider TokenProvider
+}
+
+func (t *bearerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	token, err := t.provider(req.Context())
+	if err != nil {
+		return nil, fmt.Errorf("eventing: acquire auth token: %w", err)
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return nil, errors.New("eventing: auth token is empty")
+	}
+	cloned := req.Clone(req.Context())
+	cloned.Header.Set("Authorization", "Bearer "+token)
+	return t.base.RoundTrip(cloned)
 }

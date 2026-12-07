@@ -2,6 +2,7 @@ package eventing
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -238,5 +239,64 @@ func TestClientPublishAsyncDetachesCancelAndReportsErrors(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for error callback")
+	}
+}
+
+func TestClientPublishWithTokenProvider(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	ev, err := NewEvent("com.heliantheon.test.auth.v1", "sub-auth", map[string]string{"ok": "1"})
+	if err != nil {
+		t.Fatalf("NewEvent() error = %v", err)
+	}
+
+	client, err := New(Config{
+		Endpoint: srv.URL,
+		Source:   "urn:heliantheon:test",
+		Timeout:  2 * time.Second,
+	}, WithTokenProvider(func(context.Context) (string, error) {
+		return "v4.public.sat-token", nil
+	}))
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if err := client.Publish(t.Context(), ev); err != nil {
+		t.Fatalf("Publish() error = %v", err)
+	}
+	if gotAuth != "Bearer v4.public.sat-token" {
+		t.Fatalf("Authorization = %q, want %q", gotAuth, "Bearer v4.public.sat-token")
+	}
+
+	emptyClient, err := New(Config{
+		Endpoint: srv.URL,
+		Source:   "urn:heliantheon:test",
+		Timeout:  2 * time.Second,
+	}, WithTokenProvider(func(context.Context) (string, error) {
+		return "   ", nil
+	}))
+	if err != nil {
+		t.Fatalf("New(empty) error = %v", err)
+	}
+	if err := emptyClient.Publish(t.Context(), ev); err == nil {
+		t.Fatal("Publish() with empty token expected error, got nil")
+	}
+
+	failClient, err := New(Config{
+		Endpoint: srv.URL,
+		Source:   "urn:heliantheon:test",
+		Timeout:  2 * time.Second,
+	}, WithTokenProvider(func(context.Context) (string, error) {
+		return "", errors.New("token service down")
+	}))
+	if err != nil {
+		t.Fatalf("New(fail) error = %v", err)
+	}
+	if err := failClient.Publish(t.Context(), ev); err == nil {
+		t.Fatal("Publish() with failing provider expected error, got nil")
 	}
 }
