@@ -6,7 +6,8 @@ The platform-facing packages are intentionally flat:
 
 - `log`: independent `log/slog` JSON loggers with trace/span correlation.
 - `metric`: independent Prometheus registries and safe custom metric helpers.
-- `eventing`: config-driven CloudEvents v1.0 HTTP publisher (`[eventing] endpoint / source / timeout`).
+- `crypto`: SHA-256, AES-256-GCM, Ed25519 `Signer`/`Verifier`, and X25519+HKDF-SHA256+AES-256-GCM `Sealer`/`Opener` primitives designed for local keys and future KMS backends.
+- `eventing`: config-driven CloudEvents v1.0 HTTP publisher (`[eventing] endpoint / source / timeout`), Keryx delivery request signing/verification middlewares, and event-context-bound `SealPayload`/`OpenPayload` helpers.
 - `errs`: transport-independent error model (`Kind`, `Message`, `Cause`) with HTTP/Gin and gRPC boundary adapters.
 
 Applications write logs to stdout and expose Prometheus metrics. They do not
