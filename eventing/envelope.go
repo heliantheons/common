@@ -11,8 +11,6 @@ import (
 	cryptoutil "github.com/heliantheons/common/crypto"
 )
 
-const eventSealDomain = "heliantheons:event-seal:v1"
-
 // SealPayload 使用 cryptoutil.Sealer 密封事件中的敏感业务载荷（如 OTP 验证码），
 // 并自动将 CloudEvent 的 (source, type, id, subject) 绑定为 AAD，防止密文跨事件挪用。
 func SealPayload(ctx context.Context, sealer cryptoutil.Sealer, ev Event, payload any) (cryptoutil.SealedBox, error) {
@@ -64,7 +62,7 @@ func eventSealAAD(ev Event) ([]byte, error) {
 	if source == "" || eventType == "" || id == "" {
 		return nil, errors.New("eventing: event source, type, and id are required to bind sealed payload")
 	}
-	parts := []string{eventSealDomain, source, eventType, id, subject}
+	parts := []string{source, eventType, id, subject}
 	total := len(parts) * 4
 	for _, p := range parts {
 		total += len(p)
