@@ -3,49 +3,46 @@ package errs
 import (
 	"context"
 	"log/slog"
-	"strconv"
 
 	"github.com/gin-gonic/gin"
-	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 )
 
-// PublicPayload is the default client-safe JSON body written by WriteJSON.
+// PublicPayload is the client-safe JSON body written by WriteJSON.
 type PublicPayload struct {
-	Code    string         `json:"code"`
-	Message string         `json:"message"`
-	Data    map[string]any `json:"data,omitempty"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 // PublicPayload returns the client-safe JSON payload for HTTP responses.
 func (e *Error) PublicPayload() PublicPayload {
-	payload := PublicPayload{Code: e.PublicCode(), Message: e.PublicMessage()}
-	if e != nil && e.Kind == KindRateLimited && e.RetryAfter > 0 && e.RetryAfter <= maxRetrySeconds {
-		payload.Data = map[string]any{"retry_after": e.RetryAfter}
+	if e == nil {
+		return PublicPayload{
+			Code:    KindInternal.String(),
+			Message: KindInternal.DefaultMessage(),
+		}
 	}
-	return payload
+	return PublicPayload{
+		Code:    e.Kind.String(),
+		Message: e.PublicMessage(),
+	}
 }
 
-// LogAttrs describes the classification and operation path without including
-// raw error messages or causes. Operation names must be static, non-secret labels.
+// LogAttrs returns structured attributes describing err for internal logs.
 func LogAttrs(err error) []slog.Attr {
 	if err == nil {
 		return nil
 	}
 	e := From(err)
-	attrs := []slog.Attr{
+	return []slog.Attr{
 		slog.String("error_kind", e.Kind.String()),
-		slog.String("error_code", e.PublicCode()),
+		slog.String("error", err.Error()),
 	}
-	if ops := Ops(err); len(ops) > 0 {
-		attrs = append(attrs, slog.Any("error_ops", ops))
-	}
-	return attrs
 }
 
-// Record logs the classification and records safe span attributes on server
-// failures. Cause remains available to explicitly reviewed diagnostic code.
+// Record logs err at a level matching its responsibility and marks the active
+// span on server-side failures.
 func Record(ctx context.Context, logger *slog.Logger, err error) {
 	if err == nil {
 		return
@@ -53,11 +50,8 @@ func Record(ctx context.Context, logger *slog.Logger, err error) {
 	e := From(err)
 	if e.Kind.IsServer() {
 		span := trace.SpanFromContext(ctx)
+		span.RecordError(err)
 		span.SetStatus(otelcodes.Error, e.Kind.DefaultMessage())
-		span.AddEvent("request failed", trace.WithAttributes(
-			attribute.String("error.kind", e.Kind.String()),
-			attribute.StringSlice("error.ops", Ops(err)),
-		))
 	}
 	if logger == nil {
 		return
@@ -83,9 +77,6 @@ func WriteJSON(c *gin.Context, logger *slog.Logger, err error) {
 		return
 	}
 	e := From(err)
-	if e.Kind == KindRateLimited && e.RetryAfter > 0 && e.RetryAfter <= maxRetrySeconds {
-		c.Header("Retry-After", strconv.Itoa(e.RetryAfter))
-	}
 	c.JSON(e.HTTPStatus(), e.PublicPayload())
 }
 

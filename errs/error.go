@@ -4,23 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 )
 
-const maxRetrySeconds = 1<<31 - 1
-
-var publicCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
-
 // Error is the structured platform error carrying responsibility classification,
-// optional domain code, internal operation trace, safe public message, and cause chain.
+// client-safe message, and optional underlying cause.
 type Error struct {
-	Kind       Kind   `json:"-"`
-	Code       string `json:"-"`
-	Op         string `json:"-"`
-	Message    string `json:"-"` // Explicitly safe client-facing text.
-	Cause      error  `json:"-"`
-	RetryAfter int    `json:"-"` // Public retry delay in seconds; only used for KindRateLimited.
+	Kind    Kind   `json:"-"`
+	Message string `json:"-"` // Explicitly safe client-facing text (4xx only).
+	Cause   error  `json:"-"`
 }
 
 // New creates a new structured Error with the given Kind and public message.
@@ -37,20 +29,13 @@ func Newf(kind Kind, format string, args ...any) *Error {
 }
 
 // Error returns a diagnostic string for internal logs and debugging.
-// It may include Op and Cause and must never be returned verbatim to clients;
+// It may include Cause and must never be returned verbatim to clients;
 // use PublicMessage when rendering external responses.
 func (e *Error) Error() string {
 	if e == nil {
 		return ""
 	}
-	var parts []string
-	if e.Op != "" {
-		parts = append(parts, e.Op)
-	}
-	code := e.EffectiveCode()
-	if code != "" {
-		parts = append(parts, code)
-	}
+	parts := []string{e.Kind.String()}
 	if e.Message != "" {
 		parts = append(parts, e.Message)
 	}
@@ -66,29 +51,6 @@ func (e *Error) Unwrap() error {
 		return nil
 	}
 	return e.Cause
-}
-
-// EffectiveCode returns the explicit domain Code if present, otherwise the Kind's canonical code.
-func (e *Error) EffectiveCode() string {
-	if e == nil {
-		return KindInternal.String()
-	}
-	if e.Code != "" {
-		return e.Code
-	}
-	return e.Kind.String()
-}
-
-// PublicCode returns the safe machine-readable code used at transport boundaries.
-// A server failure never exposes a private domain code.
-func (e *Error) PublicCode() string {
-	if e == nil {
-		return KindInternal.String()
-	}
-	if e.Kind.IsClient() && publicCodePattern.MatchString(e.Code) {
-		return e.Code
-	}
-	return e.Kind.String()
 }
 
 // PublicMessage returns a client-safe message.
@@ -114,58 +76,24 @@ func (e *Error) HTTPStatus() int {
 	return e.Kind.HTTPStatus()
 }
 
-// WithOp returns a shallow copy of e with Op set.
-func (e *Error) WithOp(op string) *Error {
-	copied := e.clone()
-	copied.Op = op
-	return copied
-}
-
-// WithCode returns a shallow copy of e with domain Code set.
-func (e *Error) WithCode(code string) *Error {
-	copied := e.clone()
-	copied.Code = code
-	return copied
-}
-
 // WithCause returns a shallow copy of e with Cause set.
 func (e *Error) WithCause(cause error) *Error {
-	copied := e.clone()
-	copied.Cause = cause
-	return copied
-}
-
-func (e *Error) clone() *Error {
 	if e == nil {
-		return &Error{Kind: KindInternal}
+		return &Error{Kind: KindInternal, Cause: cause}
 	}
 	copied := *e
+	copied.Cause = cause
 	return &copied
 }
 
-// Wrap annotates err with a logical operation name (e.g. "opaque.BeginLogin").
-// If err is nil, Wrap returns nil.
-// If err already wraps an *Error, its classification and details are preserved
-// so inner client/server classification is never accidentally overwritten.
-func Wrap(op string, err error) error {
-	if err == nil {
-		return nil
-	}
-	e := From(err).clone()
-	e.Op = op
-	e.Cause = err
-	return e
-}
-
-// WrapKind classifies an underlying error under an explicit Kind, operation, and message.
-// If cause is nil, WrapKind returns nil.
-func WrapKind(kind Kind, op, message string, cause error) error {
+// Wrap classifies an underlying error under an explicit Kind and public message.
+// If cause is nil, Wrap returns nil.
+func Wrap(kind Kind, message string, cause error) error {
 	if cause == nil {
 		return nil
 	}
 	return &Error{
 		Kind:    kind,
-		Op:      op,
 		Message: message,
 		Cause:   cause,
 	}
@@ -211,34 +139,28 @@ func Unprocessable(message string) *Error {
 	return New(KindUnprocessable, message)
 }
 
-// RateLimited constructs a KindRateLimited error with an optional public retry delay.
-func RateLimited(message string, retryAfterSeconds int) *Error {
-	e := New(KindRateLimited, message)
-	if retryAfterSeconds > 0 {
-		e.RetryAfter = retryAfterSeconds
-	}
-	return e
+// RateLimited constructs a KindRateLimited (429) error.
+func RateLimited(message string) *Error {
+	return New(KindRateLimited, message)
 }
 
-// Internal constructs a KindInternal (500) error recording operation and underlying cause.
-func Internal(op string, cause error) *Error {
+// Internal constructs a KindInternal (500) error wrapping cause.
+func Internal(cause error) *Error {
 	return &Error{
 		Kind:  KindInternal,
-		Op:    op,
 		Cause: cause,
 	}
 }
 
-// Unavailable constructs a KindUnavailable (503) error recording operation and underlying cause.
-func Unavailable(op string, cause error) *Error {
+// Unavailable constructs a KindUnavailable (503) error wrapping cause.
+func Unavailable(cause error) *Error {
 	return &Error{
 		Kind:  KindUnavailable,
-		Op:    op,
 		Cause: cause,
 	}
 }
 
-// From extracts an *Error from err using errors.As, or wraps an unknown error as KindInternal.
+// From extracts an *Error from err using errors.As, or classifies context and unknown errors.
 // Returns nil when err is nil.
 func From(err error) *Error {
 	if err == nil {
@@ -279,20 +201,4 @@ func IsClient(err error) bool {
 // IsServer reports whether err is non-nil and represents a server-side (5xx) error.
 func IsServer(err error) bool {
 	return err != nil && KindOf(err).IsServer()
-}
-
-// Ops walks the error unwrap chain and collects non-empty operation names from outermost to innermost.
-func Ops(err error) []string {
-	var ops []string
-	for cur := err; cur != nil; {
-		var e *Error
-		if !errors.As(cur, &e) || e == nil {
-			break
-		}
-		if e.Op != "" {
-			ops = append(ops, e.Op)
-		}
-		cur = e.Cause
-	}
-	return ops
 }

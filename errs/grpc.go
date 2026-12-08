@@ -4,18 +4,10 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"time"
 
-	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/durationpb"
-)
-
-const (
-	grpcErrorDomain = "errors.heliantheons.com"
-	grpcErrorReason = "PLATFORM_ERROR"
 )
 
 // GRPCCode maps the Kind to its canonical gRPC status code.
@@ -46,7 +38,7 @@ func (k Kind) GRPCCode() codes.Code {
 	}
 }
 
-// KindFromGRPCCode maps a gRPC status code to a platform Kind when no platform details are present.
+// KindFromGRPCCode maps a gRPC status code to a platform Kind.
 func KindFromGRPCCode(code codes.Code) Kind {
 	switch code {
 	case codes.InvalidArgument, codes.OutOfRange:
@@ -74,104 +66,49 @@ func KindFromGRPCCode(code codes.Code) Kind {
 	}
 }
 
-// ToGRPC renders a safe status. For client errors, ErrorInfo preserves the
-// public code and disambiguates Invalid from Unprocessable across opted-in peers.
+// ToGRPC renders a client-safe gRPC status error.
+// Server-side errors always use generic messages so internal causes never cross the wire.
 func ToGRPC(err error) error {
 	if err == nil {
 		return nil
 	}
-	e := From(FromGRPC("", err))
-	if e == nil {
-		return nil
-	}
-	st := status.New(e.Kind.GRPCCode(), e.PublicMessage())
-	if e.Kind.IsServer() {
-		return st.Err()
-	}
-	withInfo, detailErr := st.WithDetails(&errdetails.ErrorInfo{
-		Domain: grpcErrorDomain,
-		Reason: grpcErrorReason,
-		Metadata: map[string]string{
-			"kind": e.Kind.String(),
-			"code": e.PublicCode(),
-		},
-	})
-	if detailErr == nil {
-		st = withInfo
-	}
-	if e.Kind == KindRateLimited && e.RetryAfter > 0 && e.RetryAfter <= maxRetrySeconds {
-		withRetry, detailErr := st.WithDetails(&errdetails.RetryInfo{
-			RetryDelay: durationpb.New(time.Duration(e.RetryAfter) * time.Second),
-		})
-		if detailErr == nil {
-			st = withRetry
-		}
-	}
-	return st.Err()
+	e := From(FromGRPC(err))
+	return status.Error(e.Kind.GRPCCode(), e.PublicMessage())
 }
 
-// FromGRPC reads known status codes and supported public details. Remote messages,
-// wrappers, and arbitrary status details are diagnostic only and never reused as
-// public text. The original error remains available locally as the cause.
-func FromGRPC(op string, err error) error {
+// FromGRPC maps a gRPC error to a classified *Error, keeping the original error
+// as the local cause without adopting remote text as a public message.
+func FromGRPC(err error) error {
 	if err == nil {
 		return nil
 	}
 	var classified *Error
 	if errors.As(err, &classified) && classified != nil {
-		if op == "" {
-			return err
-		}
-		return Wrap(op, err)
+		return err
 	}
 	st, ok := status.FromError(err)
 	if !ok {
-		return Wrap(op, err)
+		return From(err)
 	}
-	out := &Error{Kind: KindFromGRPCCode(st.Code()), Op: op, Cause: err}
-	if out.Kind.IsClient() {
-		applyGRPCDetails(out, st.Details())
+	return &Error{
+		Kind:  KindFromGRPCCode(st.Code()),
+		Cause: err,
 	}
-	return out
 }
 
-// UnaryServerInterceptor records safe error telemetry and translates handler errors.
+// UnaryServerInterceptor records error telemetry and translates handler errors.
 func UnaryServerInterceptor(logger *slog.Logger) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		resp, err := handler(ctx, req)
 		if err == nil {
 			return resp, nil
 		}
-		classified := FromGRPC(info.FullMethod, err)
-		Record(ctx, logger, classified)
-		return nil, ToGRPC(classified)
-	}
-}
-
-func applyGRPCDetails(out *Error, details []any) {
-	for _, detail := range details {
-		switch d := detail.(type) {
-		case *errdetails.ErrorInfo:
-			if d.GetDomain() == grpcErrorDomain && d.GetReason() == grpcErrorReason {
-				applyGRPCErrorInfo(out, d.GetMetadata())
-			}
-		case *errdetails.RetryInfo:
-			if delay := d.GetRetryDelay(); out.Kind == KindRateLimited && delay != nil && delay.CheckValid() == nil {
-				seconds := delay.GetSeconds()
-				if seconds > 0 && seconds <= maxRetrySeconds && delay.GetNanos() == 0 {
-					out.RetryAfter = int(seconds)
-				}
-			}
+		classified := FromGRPC(err)
+		recordLogger := logger
+		if recordLogger != nil && info != nil && info.FullMethod != "" {
+			recordLogger = recordLogger.With(slog.String("rpc.method", info.FullMethod))
 		}
-	}
-}
-
-func applyGRPCErrorInfo(out *Error, meta map[string]string) {
-	kind := meta["kind"]
-	if out.Kind == KindInvalid && kind == KindUnprocessable.String() {
-		out.Kind = KindUnprocessable
-	}
-	if code := meta["code"]; kind == out.Kind.String() && publicCodePattern.MatchString(code) {
-		out.Code = code
+		Record(ctx, recordLogger, classified)
+		return nil, ToGRPC(classified)
 	}
 }

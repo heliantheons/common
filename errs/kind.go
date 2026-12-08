@@ -1,9 +1,9 @@
 // Package errs provides a unified, transport-independent error model shared across Helios services.
 //
 // Errors are classified by Kind so every failure boundary clearly distinguishes
-// client-caused failures (4xx) from system failures (5xx), preserves full cause
-// chains and logical operation traces for observability, and prevents internal
-// details from leaking across HTTP or gRPC boundaries.
+// client-caused failures (4xx) from system failures (5xx), preserves cause chains
+// for observability, and prevents internal details from leaking across HTTP or
+// gRPC boundaries.
 package errs
 
 import "net/http"
