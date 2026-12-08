@@ -74,8 +74,7 @@ func TestWrapPreservesClassificationCauseAndOps(t *testing.T) {
 
 	sentinel := errors.New("record missing")
 	inner := NotFound("user not found").WithOp("repo.GetUser").WithCause(sentinel).
-		WithCode("user_not_found").
-		WithMeta("field", "openid")
+		WithCode("user_not_found")
 	middle := fmt.Errorf("extra layer: %w", inner)
 	outer := Wrap("service.GetProfile", middle)
 
@@ -103,12 +102,9 @@ func TestWrapPreservesClassificationCauseAndOps(t *testing.T) {
 	}
 
 	// Mutating outer copy does not mutate inner sentinel error.
-	mutated := inner.WithCode("other_code").WithMeta("extra", 1)
+	mutated := inner.WithCode("other_code")
 	if inner.Code != "user_not_found" {
 		t.Errorf("inner.Code mutated to %q", inner.Code)
-	}
-	if _, leaked := inner.Meta["extra"]; leaked {
-		t.Errorf("inner.Meta mutated: %v", inner.Meta)
 	}
 	if mutated.Code != "other_code" {
 		t.Errorf("mutated.Code = %q, want other_code", mutated.Code)
@@ -120,7 +116,6 @@ func TestServerErrorsAreAlwaysRedactedPublicly(t *testing.T) {
 
 	secretCause := errors.New("pq: password authentication failed for user postgres")
 	err := Internal("db.Connect", secretCause).
-		WithMeta("dsn", "postgres://secret").
 		WithCode("db_failure")
 
 	if !IsServer(err) {
@@ -266,10 +261,10 @@ func TestGRPCPublicDetails(t *testing.T) {
 	} {
 		t.Run(tc.wantCode, func(t *testing.T) {
 			t.Parallel()
-			wireErr := ToGRPC(tc.in.WithMeta("private", "do not export"))
+			wireErr := ToGRPC(tc.in)
 			decoded := From(FromGRPC("upstream", wireErr))
-			if decoded.Kind != tc.wantKind || decoded.PublicCode() != tc.wantCode || decoded.RetryAfter != tc.wantRetry || len(decoded.Meta) != 0 {
-				t.Fatalf("decoded error has kind=%v, code=%q, retry=%d, meta=%v", decoded.Kind, decoded.PublicCode(), decoded.RetryAfter, decoded.Meta)
+			if decoded.Kind != tc.wantKind || decoded.PublicCode() != tc.wantCode || decoded.RetryAfter != tc.wantRetry {
+				t.Fatalf("decoded error has kind=%v, code=%q, retry=%d", decoded.Kind, decoded.PublicCode(), decoded.RetryAfter)
 			}
 		})
 	}
@@ -280,7 +275,7 @@ type failingHealthService struct {
 }
 
 func (failingHealthService) Check(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
-	return nil, Unprocessable("invalid service selection").WithCode("invalid_service").WithMeta("private", "do not export")
+	return nil, Unprocessable("invalid service selection").WithCode("invalid_service")
 }
 
 func TestGRPCDetailsSurviveTransport(t *testing.T) {
@@ -307,7 +302,7 @@ func TestGRPCDetailsSurviveTransport(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	_, err = healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{})
-	if got := From(FromGRPC("health.Check", err)); got == nil || got.Kind != KindUnprocessable || got.PublicCode() != "invalid_service" || len(got.Meta) != 0 {
+	if got := From(FromGRPC("health.Check", err)); got == nil || got.Kind != KindUnprocessable || got.PublicCode() != "invalid_service" {
 		t.Fatalf("unexpected result after RPC transport: %v", got)
 	}
 }
@@ -353,13 +348,13 @@ func TestContextFailuresKeepTheirMeaning(t *testing.T) {
 	}
 }
 
-func TestHTTPOmitsInternalDataAndRecordsCommittedFailures(t *testing.T) {
+func TestHTTPOmitsInternalCausesAndRecordsCommittedFailures(t *testing.T) {
 	t.Parallel()
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
 	router := gin.New()
 	router.GET("/bad", Handle(logger, func(_ *gin.Context) error {
-		return Invalid("invalid input").WithMeta("internal", "private metadata")
+		return Invalid("invalid input").WithOp("input.parse").WithCause(errors.New("private parser detail"))
 	}))
 	router.GET("/committed", Handle(logger, func(c *gin.Context) error {
 		c.String(http.StatusOK, "already sent")

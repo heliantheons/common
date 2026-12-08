@@ -7,8 +7,8 @@ Use `github.com/heliantheons/common/errs` to classify failures inside Go service
 A failure has two audiences. Operators need the failing operation and a way to inspect the cause; callers need stable outcomes without internal implementation details. Logging and forwarding raw errors would preserve text but could expose credentials or upstream diagnostics. Flattening every error at the boundary would lose actionable distinctions such as a missing user versus an unavailable dependency. Instead:
 
 - Preserve the local cause with `Unwrap` and add static operation names with `errs.Wrap`. Explicitly classify a known error at the layer that understands it. Unclassified errors default to `KindInternal`; Go context cancellation and deadlines have separate kinds.
-- Set `Code` and `Message` only to explicitly selected, client-safe values. Never use third-party error text or user-provided values as public codes or messages. `Meta` is internal only; document and type each detail that actually needs to cross a boundary.
-- At the boundary, render the public payload and record the classification and operation path. Automatic logs and spans never include raw `Cause`, `Message`, or `Meta`. Inspect causes locally or explicitly log allowlisted diagnostic fields. Use the trace ID to correlate failures across services.
+- Set `Code` and `Message` only to explicitly selected, client-safe values. Never use third-party error text or user-provided values as public codes or messages. Add an explicit typed field for any detail that needs to cross a boundary.
+- At the boundary, render the public payload and record the classification and operation path. Automatic logs and spans never include raw `Cause` or `Message`. Inspect causes locally or explicitly log allowlisted diagnostic fields. Use the trace ID to correlate failures across services.
 - HTTP and gRPC mappings are not a general-purpose, lossless serialization of Go errors. Preserve the protocol's envelope on existing endpoints (for example, OAuth `{error, error_description}`). Adoption does not add a retry policy.
 
 ## Kind Matrix
@@ -52,6 +52,6 @@ Use `errs.Handle` to adapt an error-returning handler or `errs.WriteJSON` at an 
 ### gRPC
 
 - Server: call `errs.ToGRPC` at the RPC boundary or use `errs.UnaryServerInterceptor` to translate once and record telemetry.
-- Client: call `errs.FromGRPC("hermes.GetDecryptedUser", err)` at the RPC client boundary. Remote messages, unknown status details, and arbitrary metadata are not forwarded. The original error remains available as a local cause.
+- Client: call `errs.FromGRPC("hermes.GetDecryptedUser", err)` at the RPC client boundary. Remote messages and unknown status details are not forwarded. The original error remains available locally as the cause.
 - Platform peers send `google.rpc.ErrorInfo` with domain `errors.heliantheons.com`, reason `PLATFORM_ERROR`, and allowlisted keys `kind` and `code` for client errors. Codes must be stable lower snake case (up to 64 characters). The detail cannot replace the base status classification apart from disambiguating `InvalidArgument` as `KindUnprocessable`. Rate-limit delays use `google.rpc.RetryInfo` with a positive whole-second delay. Server errors have generic messages, canonical codes, and no structured details.
-- Legacy peers sending only a gRPC status continue to interoperate through the canonical status mapping. In particular, `InvalidArgument` without platform details maps to `KindInvalid`.
+- Peers sending only a standard gRPC status continue to interoperate through the canonical status mapping. In particular, `InvalidArgument` without platform details maps to `KindInvalid`.

@@ -18,7 +18,7 @@ type PublicPayload struct {
 	Data    map[string]any `json:"data,omitempty"`
 }
 
-// PublicPayload returns safe response data; arbitrary Meta is never serialized.
+// PublicPayload returns the client-safe JSON payload for HTTP responses.
 func (e *Error) PublicPayload() PublicPayload {
 	payload := PublicPayload{Code: e.PublicCode(), Message: e.PublicMessage()}
 	if e != nil && e.Kind == KindRateLimited && e.RetryAfter > 0 && e.RetryAfter <= maxRetrySeconds {
@@ -28,7 +28,7 @@ func (e *Error) PublicPayload() PublicPayload {
 }
 
 // LogAttrs describes the classification and operation path without including
-// raw error messages or metadata. Operation names must be static, non-secret labels.
+// raw error messages or causes. Operation names must be static, non-secret labels.
 func LogAttrs(err error) []slog.Attr {
 	if err == nil {
 		return nil

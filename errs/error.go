@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"regexp"
 	"strings"
 )
@@ -16,13 +15,12 @@ var publicCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 // Error is the structured platform error carrying responsibility classification,
 // optional domain code, internal operation trace, safe public message, and cause chain.
 type Error struct {
-	Kind       Kind           `json:"-"`
-	Code       string         `json:"-"`
-	Op         string         `json:"-"`
-	Message    string         `json:"-"` // Explicitly safe client-facing text.
-	Meta       map[string]any `json:"-"` // Internal only; never sent or logged automatically.
-	Cause      error          `json:"-"`
-	RetryAfter int            `json:"-"` // Public retry delay in seconds; only used for KindRateLimited.
+	Kind       Kind   `json:"-"`
+	Code       string `json:"-"`
+	Op         string `json:"-"`
+	Message    string `json:"-"` // Explicitly safe client-facing text.
+	Cause      error  `json:"-"`
+	RetryAfter int    `json:"-"` // Public retry delay in seconds; only used for KindRateLimited.
 }
 
 // New creates a new structured Error with the given Kind and public message.
@@ -130,16 +128,6 @@ func (e *Error) WithCode(code string) *Error {
 	return copied
 }
 
-// WithMeta returns a shallow copy of e with an additional metadata entry.
-func (e *Error) WithMeta(key string, value any) *Error {
-	copied := e.clone()
-	if copied.Meta == nil {
-		copied.Meta = make(map[string]any, 1)
-	}
-	copied.Meta[key] = value
-	return copied
-}
-
 // WithCause returns a shallow copy of e with Cause set.
 func (e *Error) WithCause(cause error) *Error {
 	copied := e.clone()
@@ -152,7 +140,6 @@ func (e *Error) clone() *Error {
 		return &Error{Kind: KindInternal}
 	}
 	copied := *e
-	copied.Meta = maps.Clone(e.Meta)
 	return &copied
 }
 
