@@ -27,11 +27,11 @@ func TestSealAndOpenPayloadBindsEventContext(t *testing.T) {
 		t.Fatalf("NewHPKEOpenerFromSpec() error = %v", err)
 	}
 
-	ev, err := NewEvent("com.heliantheons.challenge.email-code.initiated", "ch-123", nil)
+	ev, err := NewEvent("com.example.challenge.email-code.initiated", "ch-123", nil)
 	if err != nil {
 		t.Fatalf("NewEvent() error = %v", err)
 	}
-	ev.SetSource("aegis")
+	ev.SetSource("producer")
 
 	type secretPayload struct {
 		Code  string `json:"code"`
@@ -67,7 +67,7 @@ func TestSealAndOpenPayloadBindsEventContext(t *testing.T) {
 	}
 
 	// Missing source before sealing must fail.
-	noSource, err := NewEvent("com.heliantheons.challenge.email-code.initiated", "ch-123", nil)
+	noSource, err := NewEvent("com.example.challenge.email-code.initiated", "ch-123", nil)
 	if err != nil {
 		t.Fatalf("NewEvent() error = %v", err)
 	}

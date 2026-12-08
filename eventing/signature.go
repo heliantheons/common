@@ -20,12 +20,12 @@ import (
 )
 
 const (
-	// HeaderKeyID Keryx 出站签名密钥标识请求头
-	HeaderKeyID = "X-Keryx-Key-Id"
-	// HeaderTimestamp Keryx 出站签名 Unix 秒级时间戳请求头
-	HeaderTimestamp = "X-Keryx-Timestamp"
-	// HeaderSignature Keryx 出站签名（base64url 无填充）请求头
-	HeaderSignature = "X-Keryx-Signature"
+	// HeaderKeyID 事件投递签名密钥标识请求头
+	HeaderKeyID = "X-Event-Key-Id"
+	// HeaderTimestamp 事件投递签名 Unix 秒级时间戳请求头
+	HeaderTimestamp = "X-Event-Timestamp"
+	// HeaderSignature 事件投递签名（base64url 无填充）请求头
+	HeaderSignature = "X-Event-Signature"
 
 	// DefaultMaxClockSkew 消费端允许的最大时钟偏移窗口
 	DefaultMaxClockSkew = 5 * time.Minute
@@ -34,19 +34,19 @@ const (
 )
 
 var (
-	// ErrMissingSignature 缺少必需的 Keryx 签名请求头
-	ErrMissingSignature = errors.New("eventing: missing keryx signature headers")
+	// ErrMissingSignature 缺少必需的事件签名请求头
+	ErrMissingSignature = errors.New("eventing: missing event signature headers")
 	// ErrInvalidTimestamp 时间戳请求头格式非法
-	ErrInvalidTimestamp = errors.New("eventing: invalid keryx timestamp")
+	ErrInvalidTimestamp = errors.New("eventing: invalid event timestamp")
 	// ErrSignatureExpired 请求时间戳超出允许的时钟偏移窗口
-	ErrSignatureExpired = errors.New("eventing: keryx signature timestamp outside allowed window")
+	ErrSignatureExpired = errors.New("eventing: event signature timestamp outside allowed window")
 	// ErrInvalidSignature 请求签名无效或已被篡改
-	ErrInvalidSignature = errors.New("eventing: invalid keryx signature")
+	ErrInvalidSignature = errors.New("eventing: invalid event signature")
 	// ErrBodyTooLarge 请求体超出允许的最大字节数
 	ErrBodyTooLarge = errors.New("eventing: request body exceeds size limit")
 )
 
-// VerifyOptions 配置 Keryx 出站投递请求验签选项。
+// VerifyOptions 配置事件投递请求验签选项。
 type VerifyOptions struct {
 	MaxSkew      time.Duration
 	MaxBodyBytes int64
@@ -78,7 +78,7 @@ func SignRequest(ctx context.Context, signer cryptoutil.Signer, req *http.Reques
 	return nil
 }
 
-// VerifyRequest 校验 Keryx 投递请求的签名与时间戳防重放窗口。
+// VerifyRequest 校验事件投递请求的签名与时间戳防重放窗口。
 func VerifyRequest(ctx context.Context, verifier cryptoutil.Verifier, req *http.Request, body []byte, opts VerifyOptions) error {
 	if verifier == nil {
 		return errors.New("eventing: verifier is required")
@@ -125,7 +125,7 @@ func VerifyRequest(ctx context.Context, verifier cryptoutil.Verifier, req *http.
 	return nil
 }
 
-// VerifyHTTPMiddleware 返回校验 Keryx 出站签名的标准 net/http 中间件。
+// VerifyHTTPMiddleware 返回校验事件投递签名的标准 net/http 中间件。
 // 验签通过后将请求体完整回填至 r.Body 供下游解析 CloudEvent。
 func VerifyHTTPMiddleware(verifier cryptoutil.Verifier, opts VerifyOptions, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -148,7 +148,7 @@ func VerifyHTTPMiddleware(verifier cryptoutil.Verifier, opts VerifyOptions, next
 	})
 }
 
-// VerifyGinMiddleware 返回挂载在业务服务 /events 路由组上的 Keryx 出站验签 Gin 中间件。
+// VerifyGinMiddleware 返回挂载在业务服务 /events 路由组上的事件投递验签 Gin 中间件。
 // 验签通过后将请求体完整回填至 c.Request.Body 供下游读取 CloudEvent。
 func VerifyGinMiddleware(verifier cryptoutil.Verifier, opts VerifyOptions) gin.HandlerFunc {
 	return func(c *gin.Context) {

@@ -21,18 +21,18 @@ func TestSignAndVerifyRequest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateEd25519KeyPair() error = %v", err)
 	}
-	signer, err := cryptoutil.NewEd25519Signer("keryx-2026-01", priv)
+	signer, err := cryptoutil.NewEd25519Signer("evt-key-1", priv)
 	if err != nil {
 		t.Fatalf("NewEd25519Signer() error = %v", err)
 	}
-	verifier, err := cryptoutil.NewEd25519VerifierFromSpec("keryx-2026-01:" + cryptoutil.EncodeKey(pub))
+	verifier, err := cryptoutil.NewEd25519VerifierFromSpec("evt-key-1:" + cryptoutil.EncodeKey(pub))
 	if err != nil {
 		t.Fatalf("NewEd25519VerifierFromSpec() error = %v", err)
 	}
 
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
-	body := []byte(`{"specversion":"1.0","id":"evt-1","source":"aegis","type":"com.heliantheons.challenge.email-code.initiated"}`)
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://chaos.heliantheon-system.svc.cluster.local:18000/events/mail", bytes.NewReader(body))
+	body := []byte(`{"specversion":"1.0","id":"evt-1","source":"producer","type":"com.example.order.created"}`)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://subscriber.internal:18000/events/mail", bytes.NewReader(body))
 
 	if err := SignRequest(t.Context(), signer, req, body, now); err != nil {
 		t.Fatalf("SignRequest() error = %v", err)
@@ -68,7 +68,7 @@ func TestSignAndVerifyRequest(t *testing.T) {
 	}
 
 	// Missing headers
-	unsignedReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://chaos.heliantheon-system.svc.cluster.local:18000/events/mail", bytes.NewReader(body))
+	unsignedReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://subscriber.internal:18000/events/mail", bytes.NewReader(body))
 	if err := VerifyRequest(t.Context(), verifier, unsignedReq, body, opts); !errors.Is(err, ErrMissingSignature) {
 		t.Fatalf("VerifyRequest(unsigned) err = %v, want ErrMissingSignature", err)
 	}
@@ -81,21 +81,21 @@ func TestVerifyGinMiddlewarePreservesCloudEventBody(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateEd25519KeyPair() error = %v", err)
 	}
-	signer, err := cryptoutil.NewEd25519Signer("keryx-2026-01", priv)
+	signer, err := cryptoutil.NewEd25519Signer("evt-key-1", priv)
 	if err != nil {
 		t.Fatalf("NewEd25519Signer() error = %v", err)
 	}
-	verifier, err := cryptoutil.NewEd25519VerifierFromSpec("keryx-2026-01:" + cryptoutil.EncodeKey(pub))
+	verifier, err := cryptoutil.NewEd25519VerifierFromSpec("evt-key-1:" + cryptoutil.EncodeKey(pub))
 	if err != nil {
 		t.Fatalf("NewEd25519VerifierFromSpec() error = %v", err)
 	}
 
 	now := time.Now().UTC()
-	ev, err := NewEvent("com.heliantheons.challenge.email-code.initiated", "ch-001", map[string]string{"channel": "user@example.com"})
+	ev, err := NewEvent("com.example.order.created", "ord-001", map[string]string{"item": "book"})
 	if err != nil {
 		t.Fatalf("NewEvent() error = %v", err)
 	}
-	ev.SetSource("aegis")
+	ev.SetSource("producer")
 	body, err := json.Marshal(ev)
 	if err != nil {
 		t.Fatalf("json.Marshal() error = %v", err)
@@ -116,7 +116,7 @@ func TestVerifyGinMiddlewarePreservesCloudEventBody(t *testing.T) {
 		c.Status(http.StatusNoContent)
 	})
 
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://chaos.heliantheon-system.svc.cluster.local:18000/events/mail", bytes.NewReader(body))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://subscriber.internal:18000/events/mail", bytes.NewReader(body))
 	req.Header.Set("Content-Type", ContentTypeCloudEvents)
 	if err := SignRequest(t.Context(), signer, req, body, now); err != nil {
 		t.Fatalf("SignRequest() error = %v", err)
@@ -127,12 +127,12 @@ func TestVerifyGinMiddlewarePreservesCloudEventBody(t *testing.T) {
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("status = %d, want 204, body = %s", rec.Code, rec.Body.String())
 	}
-	if received == nil || received.ID() != ev.ID() || received.Source() != "aegis" {
+	if received == nil || received.ID() != ev.ID() || received.Source() != "producer" {
 		t.Fatalf("unexpected received CloudEvent: %+v", received)
 	}
 
 	// Unsigned request rejected with 401
-	unsigned := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://chaos.heliantheon-system.svc.cluster.local:18000/events/mail", bytes.NewReader(body))
+	unsigned := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://subscriber.internal:18000/events/mail", bytes.NewReader(body))
 	unsigned.Header.Set("Content-Type", ContentTypeCloudEvents)
 	recUnauth := httptest.NewRecorder()
 	router.ServeHTTP(recUnauth, unsigned)
@@ -145,7 +145,7 @@ func TestVerifyGinMiddlewarePreservesCloudEventBody(t *testing.T) {
 	smallRouter.POST("/events/mail", VerifyGinMiddleware(verifier, VerifyOptions{MaxBodyBytes: 16}), func(c *gin.Context) {
 		c.Status(http.StatusNoContent)
 	})
-	bigReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://chaos/events/mail", strings.NewReader(strings.Repeat("a", 64)))
+	bigReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://subscriber.internal/events/mail", strings.NewReader(strings.Repeat("a", 64)))
 	recBig := httptest.NewRecorder()
 	smallRouter.ServeHTTP(recBig, bigReq)
 	if recBig.Code != http.StatusRequestEntityTooLarge {
@@ -174,11 +174,11 @@ func TestVerifyHTTPMiddlewareAndDefaultPortNormalization(t *testing.T) {
 	}))
 
 	// Sign with explicit :80, verify when Host omits :80.
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://chaos.heliantheon-system.svc.cluster.local:80/events/mail", bytes.NewReader(body))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://subscriber.internal:80/events/mail", bytes.NewReader(body))
 	if err := SignRequest(t.Context(), signer, req, body, now); err != nil {
 		t.Fatalf("SignRequest() error = %v", err)
 	}
-	req.Host = "chaos.heliantheon-system.svc.cluster.local"
+	req.Host = "subscriber.internal"
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNoContent {
