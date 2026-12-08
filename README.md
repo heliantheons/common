@@ -7,6 +7,7 @@ The platform-facing packages are intentionally flat:
 - `log`: independent `log/slog` JSON loggers with trace/span correlation.
 - `metric`: independent Prometheus registries and safe custom metric helpers.
 - `eventing`: config-driven CloudEvents v1.0 HTTP publisher (`[eventing] endpoint / source / timeout`).
+- `errs`: transport-independent error model (`Kind`, `Message`, `Cause`) with HTTP/Gin and gRPC boundary adapters.
 
 Applications write logs to stdout and expose Prometheus metrics. They do not
 configure an OTLP endpoint; Alloy/Beyla owns collection and trace export.
@@ -43,6 +44,8 @@ make tidy
 The API query conventions implemented by `filter`, `pagination`, and `patch` are documented in [`docs/api-query-design.md`](docs/api-query-design.md).
 
 The logging, metrics, and tracing contracts are documented in [`docs/observability.md`](docs/observability.md).
+
+The unified error handling and HTTP/gRPC boundary conventions implemented by `errs` are documented in [`docs/error-handling.md`](docs/error-handling.md).
 
 ## Package policy
 
