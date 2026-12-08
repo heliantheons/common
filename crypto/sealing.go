@@ -2,321 +2,443 @@ package cryptoutil
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/ecdh"
-	"crypto/hkdf"
-	"crypto/rand"
-	"crypto/sha256"
+	"crypto/hpke"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
 )
 
-const (
-	// AlgX25519AES256GCM X25519 ECDH + HKDF-SHA256 + AES-256-GCM 混合加密密封算法标识
-	AlgX25519AES256GCM = "x25519-hkdf-sha256-aes256gcm"
-
-	x25519KeySize = 32
-)
-
 var (
-	// ErrUnsupportedAlgorithm 密文信封算法不受支持
+	// ErrUnsupportedAlgorithm 信封算法不受支持或不在允许白名单中
 	ErrUnsupportedAlgorithm = errors.New("crypto: unsupported algorithm")
-	// ErrDecryptFailed 密文解封或认证失败
+	// ErrDecryptFailed 信封解封或认证失败
 	ErrDecryptFailed = errors.New("crypto: decrypt failed")
 )
 
-// SealedBox 自描述非对称密封信封，兼容本地私钥及未来 KMS 解封与密钥轮换。
-type SealedBox struct {
-	Algorithm  string `json:"alg"`
+// Envelope 自描述非对称加密信封（RFC 9180 HPKE），兼容本地私钥、多算法演进及未来 KMS。
+type Envelope struct {
+	KEM        uint16 `json:"kem"`
+	KDF        uint16 `json:"kdf"`
+	AEAD       uint16 `json:"aead"`
 	KeyID      string `json:"kid"`
-	Ephemeral  string `json:"epk"`
+	Enc        string `json:"enc"`
 	Ciphertext string `json:"ciphertext"`
 }
 
 // Validate 校验信封基础字段完整性。
-func (b SealedBox) Validate() error {
-	if strings.TrimSpace(b.Algorithm) == "" {
-		return fmt.Errorf("%w: algorithm is required", ErrUnsupportedAlgorithm)
+func (e Envelope) Validate() error {
+	if e.KEM == 0 || e.KDF == 0 || e.AEAD == 0 {
+		return fmt.Errorf("%w: kem, kdf, and aead identifiers are required", ErrUnsupportedAlgorithm)
 	}
-	if err := ValidateKeyID(b.KeyID); err != nil {
+	if err := ValidateKeyID(e.KeyID); err != nil {
 		return err
 	}
-	if strings.TrimSpace(b.Ephemeral) == "" {
-		return fmt.Errorf("%w: ephemeral key is required", ErrDecryptFailed)
+	if strings.TrimSpace(e.Enc) == "" {
+		return fmt.Errorf("%w: enc is required", ErrDecryptFailed)
 	}
-	if strings.TrimSpace(b.Ciphertext) == "" {
+	if strings.TrimSpace(e.Ciphertext) == "" {
 		return fmt.Errorf("%w: ciphertext is required", ErrDecryptFailed)
 	}
 	return nil
 }
 
-// Sealer 使用接收方公钥对敏感数据做认证密封，可由本地公钥或未来 KMS 实现。
+// Sealer 使用接收方公钥对敏感数据做认证密封，可由本地 HPKE 公钥或未来 KMS 实现。
 type Sealer interface {
 	KeyID() string
-	Algorithm() string
-	Seal(ctx context.Context, plaintext, aad []byte) (SealedBox, error)
+	Seal(ctx context.Context, plaintext, aad []byte) (Envelope, error)
 }
 
-// Opener 解封 SealedBox 并验证附加认证数据，可由本地私钥集合或未来 KMS 实现。
+// Opener 解封 Envelope 并验证附加认证数据，可由本地 HPKE 私钥集合或未来 KMS 实现。
 type Opener interface {
-	Open(ctx context.Context, box SealedBox, aad []byte) ([]byte, error)
+	Open(ctx context.Context, env Envelope, aad []byte) ([]byte, error)
 }
 
-// GenerateX25519KeyPair 生成一对新的 X25519 密钥交换密钥对。
-func GenerateX25519KeyPair() (*ecdh.PublicKey, *ecdh.PrivateKey, error) {
-	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+// HPKEOption 配置 HPKESealer 与 HPKEOpener 的密码套件与上下文参数。
+type HPKEOption func(*hpkeOptions)
+
+type hpkeOptions struct {
+	kdf          hpke.KDF
+	aead         hpke.AEAD
+	info         []byte
+	allowedKDFs  map[uint16]struct{}
+	allowedAEADs map[uint16]struct{}
+}
+
+// WithKDF 设置 HPKE 密钥派生算法（默认 HKDF-SHA256）。
+// 传入 HPKEOpener 且未显式调用 WithAllowedKDFs 时，自动仅允许该 KDF。
+func WithKDF(kdf hpke.KDF) HPKEOption {
+	return func(o *hpkeOptions) {
+		o.kdf = kdf
+	}
+}
+
+// WithAEAD 设置 HPKE 对称认证加密算法（默认 AES-256-GCM）。
+// 传入 HPKEOpener 且未显式调用 WithAllowedAEADs 时，自动仅允许该 AEAD。
+func WithAEAD(aead hpke.AEAD) HPKEOption {
+	return func(o *hpkeOptions) {
+		o.aead = aead
+	}
+}
+
+// WithInfo 设置 HPKE 上下文公开信息（用于域隔离，默认空；密封与解封双方必须一致）。
+func WithInfo(info []byte) HPKEOption {
+	return func(o *hpkeOptions) {
+		if len(info) == 0 {
+			o.info = nil
+			return
+		}
+		o.info = append([]byte(nil), info...)
+	}
+}
+
+// WithAllowedKDFs 显式限制 HPKEOpener 允许解封的 KDF 白名单（便于算法轮换与防降级）。
+func WithAllowedKDFs(kdfs ...hpke.KDF) HPKEOption {
+	return func(o *hpkeOptions) {
+		allowed := make(map[uint16]struct{}, len(kdfs))
+		for _, k := range kdfs {
+			if k != nil {
+				allowed[k.ID()] = struct{}{}
+			}
+		}
+		o.allowedKDFs = allowed
+	}
+}
+
+// WithAllowedAEADs 显式限制 HPKEOpener 允许解封的 AEAD 白名单（便于算法轮换与防降级）。
+func WithAllowedAEADs(aeads ...hpke.AEAD) HPKEOption {
+	return func(o *hpkeOptions) {
+		allowed := make(map[uint16]struct{}, len(aeads))
+		for _, a := range aeads {
+			if a != nil && a.ID() != hpke.ExportOnly().ID() {
+				allowed[a.ID()] = struct{}{}
+			}
+		}
+		o.allowedAEADs = allowed
+	}
+}
+
+// GenerateHPKEKeyPair 按指定 KEM 生成一对新的 HPKE 密钥对（例如 hpke.DHKEM(ecdh.X25519())）。
+func GenerateHPKEKeyPair(kem hpke.KEM) (hpke.PublicKey, hpke.PrivateKey, error) {
+	if kem == nil {
+		return nil, nil, fmt.Errorf("%w: kem is required", ErrInvalidKey)
+	}
+	priv, err := kem.GenerateKey()
 	if err != nil {
-		return nil, nil, fmt.Errorf("crypto: generate x25519 key pair: %w", err)
+		return nil, nil, fmt.Errorf("crypto: generate hpke key pair: %w", err)
 	}
 	return priv.PublicKey(), priv, nil
 }
 
-// ParseX25519PublicKey 解析编码的 32 字节 X25519 公钥。
-func ParseX25519PublicKey(encoded string) (*ecdh.PublicKey, error) {
+// ParseHPKEPublicKey 按指定 KEM 解码 base64 编码的 HPKE 公钥。
+func ParseHPKEPublicKey(kem hpke.KEM, encoded string) (hpke.PublicKey, error) {
+	if kem == nil {
+		return nil, fmt.Errorf("%w: kem is required", ErrInvalidKey)
+	}
 	raw, err := DecodeKey(encoded)
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) != x25519KeySize {
-		return nil, fmt.Errorf("%w: x25519 public key must be %d bytes, got %d", ErrInvalidKey, x25519KeySize, len(raw))
-	}
-	pub, err := ecdh.X25519().NewPublicKey(raw)
+	pub, err := kem.NewPublicKey(raw)
 	if err != nil {
-		return nil, fmt.Errorf("%w: parse x25519 public key: %w", ErrInvalidKey, err)
+		return nil, fmt.Errorf("%w: parse hpke public key: %w", ErrInvalidKey, err)
 	}
 	return pub, nil
 }
 
-// ParseX25519PrivateKey 解析编码的 32 字节 X25519 私钥。
-func ParseX25519PrivateKey(encoded string) (*ecdh.PrivateKey, error) {
+// ParseHPKEPrivateKey 按指定 KEM 解码 base64 编码的 HPKE 私钥。
+func ParseHPKEPrivateKey(kem hpke.KEM, encoded string) (hpke.PrivateKey, error) {
+	if kem == nil {
+		return nil, fmt.Errorf("%w: kem is required", ErrInvalidKey)
+	}
 	raw, err := DecodeKey(encoded)
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) != x25519KeySize {
-		return nil, fmt.Errorf("%w: x25519 private key must be %d bytes, got %d", ErrInvalidKey, x25519KeySize, len(raw))
-	}
-	priv, err := ecdh.X25519().NewPrivateKey(raw)
+	priv, err := kem.NewPrivateKey(raw)
 	if err != nil {
-		return nil, fmt.Errorf("%w: parse x25519 private key: %w", ErrInvalidKey, err)
+		return nil, fmt.Errorf("%w: parse hpke private key: %w", ErrInvalidKey, err)
 	}
 	return priv, nil
 }
 
-// X25519Sealer 基于 X25519 + HKDF-SHA256 + AES-256-GCM 的本地密封器。
-type X25519Sealer struct {
+// HPKESealer 基于 Go 标准库 crypto/hpke（RFC 9180）的本地非对称密封器。
+type HPKESealer struct {
 	keyID        string
-	recipientPub *ecdh.PublicKey
-	domain       string
+	recipientPub hpke.PublicKey
+	kdf          hpke.KDF
+	aead         hpke.AEAD
+	info         []byte
 }
 
-// NewX25519Sealer 使用接收方 kid、X25519 公钥与可选 HKDF 域隔离标签 domain 构造密封器。
-// domain 留空时 HKDF info 仅绑定算法与 kid；非空时密封方与解封方必须传入相同值。
-func NewX25519Sealer(keyID string, recipientPub *ecdh.PublicKey, domain string) (*X25519Sealer, error) {
+// NewHPKESealer 使用接收方 kid 与 HPKE 公钥构造密封器。
+// 可通过 WithKDF / WithAEAD / WithInfo 自定义套件与域隔离信息（默认 HKDF-SHA256 + AES-256-GCM + 空 info）。
+func NewHPKESealer(keyID string, recipientPub hpke.PublicKey, opts ...HPKEOption) (*HPKESealer, error) {
 	if err := ValidateKeyID(keyID); err != nil {
 		return nil, err
 	}
-	if recipientPub == nil || recipientPub.Curve() != ecdh.X25519() {
-		return nil, fmt.Errorf("%w: x25519 public key is required", ErrInvalidKey)
+	if recipientPub == nil || recipientPub.KEM() == nil {
+		return nil, fmt.Errorf("%w: hpke public key is required", ErrInvalidKey)
 	}
-	pubCopy, err := ecdh.X25519().NewPublicKey(recipientPub.Bytes())
-	if err != nil {
-		return nil, fmt.Errorf("%w: copy x25519 public key: %w", ErrInvalidKey, err)
+	cfg := resolveHPKEOptions(opts)
+	kdf := cfg.kdf
+	if kdf == nil {
+		kdf = hpke.HKDFSHA256()
 	}
-	return &X25519Sealer{
+	aead := cfg.aead
+	if aead == nil {
+		aead = hpke.AES256GCM()
+	}
+	if aead.ID() == hpke.ExportOnly().ID() {
+		return nil, fmt.Errorf("%w: export-only AEAD cannot seal payloads", ErrUnsupportedAlgorithm)
+	}
+	return &HPKESealer{
 		keyID:        strings.TrimSpace(keyID),
-		recipientPub: pubCopy,
-		domain:       strings.TrimSpace(domain),
+		recipientPub: recipientPub,
+		kdf:          kdf,
+		aead:         aead,
+		info:         cfg.info,
 	}, nil
 }
 
-// NewX25519SealerFromSpec 从 "kid:base64url_pub" 配置与可选 HKDF 域隔离标签 domain 构造密封器。
-func NewX25519SealerFromSpec(spec, domain string) (*X25519Sealer, error) {
+// NewHPKESealerFromSpec 从 "kid:base64url_pub" 配置与指定 KEM 构造 HPKE 密封器。
+func NewHPKESealerFromSpec(kem hpke.KEM, spec string, opts ...HPKEOption) (*HPKESealer, error) {
 	kid, encoded, err := ParseKeySpec(spec)
 	if err != nil {
 		return nil, err
 	}
-	pub, err := ParseX25519PublicKey(encoded)
+	pub, err := ParseHPKEPublicKey(kem, encoded)
 	if err != nil {
-		return nil, fmt.Errorf("x25519 public key %q: %w", kid, err)
+		return nil, fmt.Errorf("hpke public key %q: %w", kid, err)
 	}
-	return NewX25519Sealer(kid, pub, domain)
+	return NewHPKESealer(kid, pub, opts...)
 }
 
 // KeyID 返回接收方密钥标识。
-func (s *X25519Sealer) KeyID() string {
+func (s *HPKESealer) KeyID() string {
 	return s.keyID
 }
 
-// Algorithm 返回密封算法标识。
-func (*X25519Sealer) Algorithm() string {
-	return AlgX25519AES256GCM
+// KEM 返回当前密封器使用的 KEM。
+func (s *HPKESealer) KEM() hpke.KEM {
+	return s.recipientPub.KEM()
 }
 
-// Seal 使用一次性 X25519 密钥交换派生 AES-256-GCM 密钥并认证密封明文。
-func (s *X25519Sealer) Seal(ctx context.Context, plaintext, aad []byte) (SealedBox, error) {
+// KDF 返回当前密封器使用的 KDF。
+func (s *HPKESealer) KDF() hpke.KDF {
+	return s.kdf
+}
+
+// AEAD 返回当前密封器使用的 AEAD。
+func (s *HPKESealer) AEAD() hpke.AEAD {
+	return s.aead
+}
+
+// Seal 使用 RFC 9180 HPKE 对明文做认证密封，并将信封头与调用方 AAD 一同认证绑定。
+func (s *HPKESealer) Seal(ctx context.Context, plaintext, aad []byte) (Envelope, error) {
 	if err := ctx.Err(); err != nil {
-		return SealedBox{}, err
+		return Envelope{}, err
 	}
-	ephemeralPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	enc, sender, err := hpke.NewSender(s.recipientPub, s.kdf, s.aead, s.info)
 	if err != nil {
-		return SealedBox{}, fmt.Errorf("crypto: generate ephemeral x25519 key: %w", err)
+		return Envelope{}, fmt.Errorf("crypto: create hpke sender: %w", err)
 	}
-	sharedSecret, err := ephemeralPriv.ECDH(s.recipientPub)
+	kemID := s.recipientPub.KEM().ID()
+	kdfID := s.kdf.ID()
+	aeadID := s.aead.ID()
+	fullAAD := canonicalEnvelopeAAD(kemID, kdfID, aeadID, s.keyID, enc, aad)
+	ciphertext, err := sender.Seal(fullAAD, plaintext)
 	if err != nil {
-		return SealedBox{}, fmt.Errorf("crypto: x25519 ecdh: %w", err)
+		return Envelope{}, fmt.Errorf("crypto: hpke seal: %w", err)
 	}
-	epkBytes := ephemeralPriv.PublicKey().Bytes()
-	dataKey, err := deriveSealedBoxKey(sharedSecret, epkBytes, s.recipientPub.Bytes(), s.domain, AlgX25519AES256GCM, s.keyID)
-	if err != nil {
-		return SealedBox{}, err
-	}
-	gcm, err := newAES256GCM(dataKey)
-	if err != nil {
-		return SealedBox{}, err
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return SealedBox{}, fmt.Errorf("crypto: generate nonce: %w", err)
-	}
-	fullAAD := canonicalSealedAAD(AlgX25519AES256GCM, s.keyID, epkBytes, aad)
-	sealed := gcm.Seal(nonce, nonce, plaintext, fullAAD)
-	return SealedBox{
-		Algorithm:  AlgX25519AES256GCM,
+	return Envelope{
+		KEM:        kemID,
+		KDF:        kdfID,
+		AEAD:       aeadID,
 		KeyID:      s.keyID,
-		Ephemeral:  EncodeKey(epkBytes),
-		Ciphertext: EncodeKey(sealed),
+		Enc:        EncodeKey(enc),
+		Ciphertext: EncodeKey(ciphertext),
 	}, nil
 }
 
-// X25519Opener 支持多 kid 私钥集合的本地解封器（便于密钥轮换）。
-type X25519Opener struct {
-	privateKeys map[string]*ecdh.PrivateKey
-	domain      string
+// HPKEOpener 支持多 kid 私钥集合与多算法白名单的本地 HPKE 解封器（便于密钥与套件平滑轮换）。
+type HPKEOpener struct {
+	privateKeys  map[string]hpke.PrivateKey
+	info         []byte
+	allowedKDFs  map[uint16]struct{}
+	allowedAEADs map[uint16]struct{}
 }
 
-// NewX25519Opener 从 kid -> X25519 私钥映射与可选 HKDF 域隔离标签 domain 构造解封器。
-// domain 必须与对应密封器传入的值一致。
-func NewX25519Opener(privateKeys map[string]*ecdh.PrivateKey, domain string) (*X25519Opener, error) {
+// NewHPKEOpener 从 kid -> HPKE 私钥映射构造解封器。
+// 未指定允许列表时，默认接受全部 RFC 9180 标准 KDF 与非 ExportOnly 的 AEAD，并按信封字段自动分发。
+func NewHPKEOpener(privateKeys map[string]hpke.PrivateKey, opts ...HPKEOption) (*HPKEOpener, error) {
 	if len(privateKeys) == 0 {
-		return nil, fmt.Errorf("%w: at least one x25519 private key is required", ErrInvalidKey)
+		return nil, fmt.Errorf("%w: at least one hpke private key is required", ErrInvalidKey)
 	}
-	copied := make(map[string]*ecdh.PrivateKey, len(privateKeys))
+	copied := make(map[string]hpke.PrivateKey, len(privateKeys))
 	for kid, priv := range privateKeys {
 		if err := ValidateKeyID(kid); err != nil {
 			return nil, err
 		}
-		if priv == nil || priv.Curve() != ecdh.X25519() {
-			return nil, fmt.Errorf("%w: x25519 private key %q is required", ErrInvalidKey, kid)
+		if priv == nil || priv.KEM() == nil {
+			return nil, fmt.Errorf("%w: hpke private key %q is required", ErrInvalidKey, kid)
 		}
-		privCopy, err := ecdh.X25519().NewPrivateKey(priv.Bytes())
-		if err != nil {
-			return nil, fmt.Errorf("%w: copy x25519 private key %q: %w", ErrInvalidKey, kid, err)
-		}
-		copied[strings.TrimSpace(kid)] = privCopy
+		copied[strings.TrimSpace(kid)] = priv
 	}
-	return &X25519Opener{
-		privateKeys: copied,
-		domain:      strings.TrimSpace(domain),
+
+	cfg := resolveHPKEOptions(opts)
+	allowedKDFs, allowedAEADs, err := resolveAllowedSuites(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &HPKEOpener{
+		privateKeys:  copied,
+		info:         cfg.info,
+		allowedKDFs:  allowedKDFs,
+		allowedAEADs: allowedAEADs,
 	}, nil
 }
 
-// NewX25519OpenerFromSpec 从 "kid1:priv1,kid2:priv2" 配置与可选 HKDF 域隔离标签 domain 构造解封器。
-func NewX25519OpenerFromSpec(spec, domain string) (*X25519Opener, error) {
+// NewHPKEOpenerFromSpec 从 "kid1:priv1,kid2:priv2" 配置与指定 KEM 构造 HPKE 解封器。
+func NewHPKEOpenerFromSpec(kem hpke.KEM, spec string, opts ...HPKEOption) (*HPKEOpener, error) {
 	rawMap, err := ParseKeyMap(spec)
 	if err != nil {
 		return nil, err
 	}
-	keys := make(map[string]*ecdh.PrivateKey, len(rawMap))
+	keys := make(map[string]hpke.PrivateKey, len(rawMap))
 	for kid, encoded := range rawMap {
-		priv, err := ParseX25519PrivateKey(encoded)
+		priv, err := ParseHPKEPrivateKey(kem, encoded)
 		if err != nil {
-			return nil, fmt.Errorf("x25519 private key %q: %w", kid, err)
+			return nil, fmt.Errorf("hpke private key %q: %w", kid, err)
 		}
 		keys[kid] = priv
 	}
-	return NewX25519Opener(keys, domain)
+	return NewHPKEOpener(keys, opts...)
 }
 
-// Open 解封 SealedBox 并验证信封元数据与调用方 AAD。
-func (o *X25519Opener) Open(ctx context.Context, box SealedBox, aad []byte) ([]byte, error) {
+// Open 解封 Envelope 并验证算法白名单、信封头完整性与调用方 AAD。
+func (o *HPKEOpener) Open(ctx context.Context, env Envelope, aad []byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := box.Validate(); err != nil {
+	if err := env.Validate(); err != nil {
 		return nil, err
 	}
-	if box.Algorithm != AlgX25519AES256GCM {
-		return nil, fmt.Errorf("%w: %s", ErrUnsupportedAlgorithm, box.Algorithm)
-	}
-	priv, ok := o.privateKeys[strings.TrimSpace(box.KeyID)]
+	priv, ok := o.privateKeys[strings.TrimSpace(env.KeyID)]
 	if !ok {
-		return nil, fmt.Errorf("%w: %s", ErrUnknownKeyID, box.KeyID)
+		return nil, fmt.Errorf("%w: %s", ErrUnknownKeyID, env.KeyID)
 	}
-	epk, err := ParseX25519PublicKey(box.Ephemeral)
+	if env.KEM != priv.KEM().ID() {
+		return nil, fmt.Errorf("%w: kem %d does not match key %q", ErrUnsupportedAlgorithm, env.KEM, env.KeyID)
+	}
+	kdf, aead, err := o.resolveSuite(env)
 	if err != nil {
-		return nil, fmt.Errorf("%w: invalid ephemeral key", ErrDecryptFailed)
+		return nil, err
 	}
-	rawCipher, err := DecodeKey(box.Ciphertext)
+	encBytes, err := DecodeKey(env.Enc)
+	if err != nil {
+		return nil, fmt.Errorf("%w: decode enc", ErrDecryptFailed)
+	}
+	cipherBytes, err := DecodeKey(env.Ciphertext)
 	if err != nil {
 		return nil, fmt.Errorf("%w: decode ciphertext", ErrDecryptFailed)
 	}
-	sharedSecret, err := priv.ECDH(epk)
+	recipient, err := hpke.NewRecipient(encBytes, priv, kdf, aead, o.info)
 	if err != nil {
-		return nil, fmt.Errorf("%w: ecdh failed", ErrDecryptFailed)
+		return nil, fmt.Errorf("%w: create hpke recipient", ErrDecryptFailed)
 	}
-	dataKey, err := deriveSealedBoxKey(sharedSecret, epk.Bytes(), priv.PublicKey().Bytes(), o.domain, box.Algorithm, box.KeyID)
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := newAES256GCM(dataKey)
-	if err != nil {
-		return nil, err
-	}
-	nonceSize := gcm.NonceSize()
-	if len(rawCipher) < nonceSize+gcm.Overhead() {
-		return nil, fmt.Errorf("%w: ciphertext too short", ErrDecryptFailed)
-	}
-	fullAAD := canonicalSealedAAD(box.Algorithm, box.KeyID, epk.Bytes(), aad)
-	plaintext, err := gcm.Open(nil, rawCipher[:nonceSize], rawCipher[nonceSize:], fullAAD)
+	fullAAD := canonicalEnvelopeAAD(env.KEM, env.KDF, env.AEAD, env.KeyID, encBytes, aad)
+	plaintext, err := recipient.Open(fullAAD, cipherBytes)
 	if err != nil {
 		return nil, ErrDecryptFailed
 	}
 	return plaintext, nil
 }
 
-func deriveSealedBoxKey(sharedSecret, epkBytes, recipientPubBytes []byte, domain, alg, keyID string) ([]byte, error) {
-	salt := make([]byte, 0, len(epkBytes)+len(recipientPubBytes))
-	salt = append(salt, epkBytes...)
-	salt = append(salt, recipientPubBytes...)
-	info := alg + ":" + keyID
-	if domain != "" {
-		info = domain + ":" + info
+func (o *HPKEOpener) resolveSuite(env Envelope) (hpke.KDF, hpke.AEAD, error) {
+	if _, ok := o.allowedKDFs[env.KDF]; !ok {
+		return nil, nil, fmt.Errorf("%w: kdf %d is not allowed", ErrUnsupportedAlgorithm, env.KDF)
 	}
-	return hkdf.Key(sha256.New, sharedSecret, salt, info, 32)
+	if _, ok := o.allowedAEADs[env.AEAD]; !ok {
+		return nil, nil, fmt.Errorf("%w: aead %d is not allowed", ErrUnsupportedAlgorithm, env.AEAD)
+	}
+	kdf, err := hpke.NewKDF(env.KDF)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: kdf %d", ErrUnsupportedAlgorithm, env.KDF)
+	}
+	aead, err := hpke.NewAEAD(env.AEAD)
+	if err != nil || aead.ID() == hpke.ExportOnly().ID() {
+		return nil, nil, fmt.Errorf("%w: aead %d", ErrUnsupportedAlgorithm, env.AEAD)
+	}
+	return kdf, aead, nil
 }
 
-func newAES256GCM(key []byte) (cipher.AEAD, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, fmt.Errorf("crypto: create aes cipher: %w", err)
+func resolveAllowedSuites(cfg hpkeOptions) (map[uint16]struct{}, map[uint16]struct{}, error) {
+	allowedKDFs := cfg.allowedKDFs
+	if allowedKDFs == nil {
+		if cfg.kdf != nil {
+			allowedKDFs = map[uint16]struct{}{cfg.kdf.ID(): {}}
+		} else {
+			allowedKDFs = defaultAllowedKDFs()
+		}
 	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, fmt.Errorf("crypto: create gcm: %w", err)
+	if len(allowedKDFs) == 0 {
+		return nil, nil, fmt.Errorf("%w: at least one allowed KDF is required", ErrUnsupportedAlgorithm)
 	}
-	return gcm, nil
+
+	allowedAEADs := cfg.allowedAEADs
+	if allowedAEADs == nil {
+		if cfg.aead != nil {
+			if cfg.aead.ID() == hpke.ExportOnly().ID() {
+				return nil, nil, fmt.Errorf("%w: export-only AEAD cannot open payloads", ErrUnsupportedAlgorithm)
+			}
+			allowedAEADs = map[uint16]struct{}{cfg.aead.ID(): {}}
+		} else {
+			allowedAEADs = defaultAllowedAEADs()
+		}
+	}
+	if len(allowedAEADs) == 0 {
+		return nil, nil, fmt.Errorf("%w: at least one allowed AEAD is required", ErrUnsupportedAlgorithm)
+	}
+	return allowedKDFs, allowedAEADs, nil
 }
 
-func canonicalSealedAAD(alg, keyID string, epkBytes, callerAAD []byte) []byte {
-	total := 4*4 + len(alg) + len(keyID) + len(epkBytes) + len(callerAAD)
+func resolveHPKEOptions(opts []HPKEOption) hpkeOptions {
+	var resolved hpkeOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&resolved)
+		}
+	}
+	return resolved
+}
+
+func defaultAllowedKDFs() map[uint16]struct{} {
+	return map[uint16]struct{}{
+		hpke.HKDFSHA256().ID(): {},
+		hpke.HKDFSHA384().ID(): {},
+		hpke.HKDFSHA512().ID(): {},
+		hpke.SHAKE128().ID():   {},
+		hpke.SHAKE256().ID():   {},
+	}
+}
+
+func defaultAllowedAEADs() map[uint16]struct{} {
+	return map[uint16]struct{}{
+		hpke.AES128GCM().ID():        {},
+		hpke.AES256GCM().ID():        {},
+		hpke.ChaCha20Poly1305().ID(): {},
+	}
+}
+
+func canonicalEnvelopeAAD(kemID, kdfID, aeadID uint16, keyID string, encBytes, callerAAD []byte) []byte {
+	total := 6 + 3*4 + len(keyID) + len(encBytes) + len(callerAAD)
 	buf := make([]byte, 0, total)
-	buf = appendLenPrefixed(buf, []byte(alg))
+	buf = binary.BigEndian.AppendUint16(buf, kemID)
+	buf = binary.BigEndian.AppendUint16(buf, kdfID)
+	buf = binary.BigEndian.AppendUint16(buf, aeadID)
 	buf = appendLenPrefixed(buf, []byte(keyID))
-	buf = appendLenPrefixed(buf, epkBytes)
+	buf = appendLenPrefixed(buf, encBytes)
 	buf = appendLenPrefixed(buf, callerAAD)
 	return buf
 }

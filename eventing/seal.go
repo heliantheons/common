@@ -11,29 +11,29 @@ import (
 	cryptoutil "github.com/heliantheons/common/crypto"
 )
 
-// SealPayload 使用 cryptoutil.Sealer 密封事件中的敏感业务载荷（如 OTP 验证码），
+// SealPayload 使用 cryptoutil.Sealer 将事件中的敏感业务载荷（如 OTP 验证码）密封为加密信封，
 // 并自动将 CloudEvent 的 (source, type, id, subject) 绑定为 AAD，防止密文跨事件挪用。
-func SealPayload(ctx context.Context, sealer cryptoutil.Sealer, ev Event, payload any) (cryptoutil.SealedBox, error) {
+func SealPayload(ctx context.Context, sealer cryptoutil.Sealer, ev Event, payload any) (cryptoutil.Envelope, error) {
 	if sealer == nil {
-		return cryptoutil.SealedBox{}, errors.New("eventing: sealer is required")
+		return cryptoutil.Envelope{}, errors.New("eventing: sealer is required")
 	}
 	aad, err := eventSealAAD(ev)
 	if err != nil {
-		return cryptoutil.SealedBox{}, err
+		return cryptoutil.Envelope{}, err
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return cryptoutil.SealedBox{}, fmt.Errorf("eventing: marshal sealed payload: %w", err)
+		return cryptoutil.Envelope{}, fmt.Errorf("eventing: marshal sealed payload: %w", err)
 	}
-	box, err := sealer.Seal(ctx, raw, aad)
+	env, err := sealer.Seal(ctx, raw, aad)
 	if err != nil {
-		return cryptoutil.SealedBox{}, fmt.Errorf("eventing: seal payload: %w", err)
+		return cryptoutil.Envelope{}, fmt.Errorf("eventing: seal payload: %w", err)
 	}
-	return box, nil
+	return env, nil
 }
 
-// OpenPayload 使用 cryptoutil.Opener 解封事件中的敏感业务载荷并校验 CloudEvent 上下文 AAD。
-func OpenPayload(ctx context.Context, opener cryptoutil.Opener, ev Event, box cryptoutil.SealedBox, dst any) error {
+// OpenPayload 使用 cryptoutil.Opener 解封事件中的加密信封并校验 CloudEvent 上下文 AAD。
+func OpenPayload(ctx context.Context, opener cryptoutil.Opener, ev Event, env cryptoutil.Envelope, dst any) error {
 	if opener == nil {
 		return errors.New("eventing: opener is required")
 	}
@@ -44,7 +44,7 @@ func OpenPayload(ctx context.Context, opener cryptoutil.Opener, ev Event, box cr
 	if err != nil {
 		return err
 	}
-	raw, err := opener.Open(ctx, box, aad)
+	raw, err := opener.Open(ctx, env, aad)
 	if err != nil {
 		return fmt.Errorf("eventing: open payload: %w", err)
 	}
