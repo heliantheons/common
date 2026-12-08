@@ -33,6 +33,10 @@ const (
 	KindRateLimited
 	// KindUnavailable represents a temporarily unavailable upstream or service (503).
 	KindUnavailable
+	// KindCanceled indicates the caller canceled the operation (HTTP 499).
+	KindCanceled
+	// KindDeadlineExceeded indicates the operation exceeded its deadline (HTTP 504).
+	KindDeadlineExceeded
 )
 
 // String returns the canonical machine-readable snake_case code for the Kind.
@@ -56,6 +60,10 @@ func (k Kind) String() string {
 		return "rate_limited"
 	case KindUnavailable:
 		return "unavailable"
+	case KindCanceled:
+		return "canceled"
+	case KindDeadlineExceeded:
+		return "deadline_exceeded"
 	default:
 		return "internal_error"
 	}
@@ -82,12 +90,16 @@ func (k Kind) HTTPStatus() int {
 		return http.StatusTooManyRequests
 	case KindUnavailable:
 		return http.StatusServiceUnavailable
+	case KindCanceled:
+		return 499 // Client Closed Request; no standard HTTP equivalent.
+	case KindDeadlineExceeded:
+		return http.StatusGatewayTimeout
 	default:
 		return http.StatusInternalServerError
 	}
 }
 
-// IsClient reports whether the Kind represents a client-caused (4xx) failure.
+// IsClient reports whether the Kind corresponds to a client-side HTTP status.
 func (k Kind) IsClient() bool {
 	switch k {
 	case KindInvalid,
@@ -97,7 +109,7 @@ func (k Kind) IsClient() bool {
 		KindConflict,
 		KindPreconditionFailed,
 		KindUnprocessable,
-		KindRateLimited:
+		KindRateLimited, KindCanceled:
 		return true
 	default:
 		return false
@@ -130,6 +142,10 @@ func (k Kind) DefaultMessage() string {
 		return "too many requests"
 	case KindUnavailable:
 		return "service temporarily unavailable"
+	case KindCanceled:
+		return "request canceled"
+	case KindDeadlineExceeded:
+		return "deadline exceeded"
 	default:
 		return "internal server error"
 	}

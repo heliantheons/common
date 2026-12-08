@@ -7,18 +7,24 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 func TestKindClassificationAndMappings(t *testing.T) {
@@ -40,6 +46,8 @@ func TestKindClassificationAndMappings(t *testing.T) {
 		{KindUnprocessable, http.StatusUnprocessableEntity, codes.InvalidArgument, true},
 		{KindRateLimited, http.StatusTooManyRequests, codes.ResourceExhausted, true},
 		{KindUnavailable, http.StatusServiceUnavailable, codes.Unavailable, false},
+		{KindCanceled, 499, codes.Canceled, true},
+		{KindDeadlineExceeded, http.StatusGatewayTimeout, codes.DeadlineExceeded, false},
 	}
 
 	for _, tc := range cases {
@@ -65,7 +73,7 @@ func TestWrapPreservesClassificationCauseAndOps(t *testing.T) {
 	t.Parallel()
 
 	sentinel := errors.New("record missing")
-	inner := WrapKind(KindNotFound, "repo.GetUser", "user not found", sentinel).
+	inner := NotFound("user not found").WithOp("repo.GetUser").WithCause(sentinel).
 		WithCode("user_not_found").
 		WithMeta("field", "openid")
 	middle := fmt.Errorf("extra layer: %w", inner)
@@ -122,7 +130,7 @@ func TestServerErrorsAreAlwaysRedactedPublicly(t *testing.T) {
 		t.Fatalf("PublicMessage() = %q, want redacted generic message", got)
 	}
 	payload := err.PublicPayload()
-	if payload.Message != "internal server error" {
+	if payload.Message != "internal server error" || payload.Code != "internal_error" {
 		t.Fatalf("PublicPayload().Message = %q, want redacted generic message", payload.Message)
 	}
 	if payload.Data != nil {
@@ -145,8 +153,8 @@ func TestGRPCRoundTripAndInterceptor(t *testing.T) {
 	if !IsKind(back, KindNotFound) {
 		t.Fatalf("FromGRPC kind = %v, want KindNotFound", KindOf(back))
 	}
-	if From(back).PublicMessage() != "user not found" {
-		t.Fatalf("FromGRPC message = %q, want %q", From(back).PublicMessage(), "user not found")
+	if From(back).PublicMessage() != "resource not found" {
+		t.Fatalf("FromGRPC message = %q, want %q", From(back).PublicMessage(), "resource not found")
 	}
 
 	// Server error is redacted across gRPC.
@@ -183,18 +191,20 @@ func TestGRPCRoundTripAndInterceptor(t *testing.T) {
 	if strings.Contains(err.Error(), "redis connection refused") {
 		t.Fatalf("interceptor leaked internal detail: %q", err.Error())
 	}
-	if !strings.Contains(logBuf.String(), "redis connection refused") || !strings.Contains(logBuf.String(), "/hermes.v1.UserService/GetUser") {
-		t.Fatalf("log output missing diagnostic cause or op: %s", logBuf.String())
+	if strings.Contains(logBuf.String(), "redis connection refused") || !strings.Contains(logBuf.String(), "/hermes.v1.UserService/GetUser") {
+		t.Fatalf("expected a safe diagnostic operation in logs: %s", logBuf.String())
 	}
 	spans := exporter.GetSpans()
 	if len(spans) != 1 || len(spans[0].Events) == 0 {
 		t.Fatalf("expected OTel span error recorded, got spans=%+v", spans)
 	}
+	if strings.Contains(fmt.Sprintf("%+v", spans), "redis connection refused") {
+		t.Fatal("trace contains the raw cause")
+	}
 }
 
 func TestHTTPHandleAndWriteJSON(t *testing.T) {
 	t.Parallel()
-	gin.SetMode(gin.TestMode)
 
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
@@ -222,7 +232,7 @@ func TestHTTPHandleAndWriteJSON(t *testing.T) {
 	if err := json.Unmarshal(rec1.Body.Bytes(), &body1); err != nil {
 		t.Fatalf("unmarshal body1: %v", err)
 	}
-	if body1.Code != "rate_limited" || body1.Message != "too many attempts" {
+	if body1.Code != "rate_limited" || body1.Message != "too many attempts" || body1.Data["retry_after"] != float64(45) {
 		t.Fatalf("body1 = %+v", body1)
 	}
 
@@ -237,7 +247,136 @@ func TestHTTPHandleAndWriteJSON(t *testing.T) {
 	if strings.Contains(rec2.Body.String(), "postgres timeout") {
 		t.Fatalf("HTTP 500 leaked internal cause: %s", rec2.Body.String())
 	}
-	if !strings.Contains(logBuf.String(), "postgres timeout") || !strings.Contains(logBuf.String(), `"level":"ERROR"`) {
-		t.Fatalf("log output missing ERROR record with cause: %s", logBuf.String())
+	if strings.Contains(logBuf.String(), "postgres timeout") || !strings.Contains(logBuf.String(), `"level":"ERROR"`) || !strings.Contains(logBuf.String(), "recipe.List") {
+		t.Fatalf("expected an ERROR record with the operation but not the cause: %s", logBuf.String())
+	}
+}
+
+func TestGRPCPublicDetails(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		in        *Error
+		wantKind  Kind
+		wantCode  string
+		wantRetry int
+	}{
+		{Unprocessable("invalid content").WithCode("invalid_content"), KindUnprocessable, "invalid_content", 0},
+		{RateLimited("slow down", 45), KindRateLimited, "rate_limited", 45},
+		{Unavailable("upstream.search", errors.New("private cause")).WithCode("private_code"), KindUnavailable, "unavailable", 0},
+	} {
+		t.Run(tc.wantCode, func(t *testing.T) {
+			t.Parallel()
+			wireErr := ToGRPC(tc.in.WithMeta("private", "do not export"))
+			decoded := From(FromGRPC("upstream", wireErr))
+			if decoded.Kind != tc.wantKind || decoded.PublicCode() != tc.wantCode || decoded.RetryAfter != tc.wantRetry || len(decoded.Meta) != 0 {
+				t.Fatalf("decoded error has kind=%v, code=%q, retry=%d, meta=%v", decoded.Kind, decoded.PublicCode(), decoded.RetryAfter, decoded.Meta)
+			}
+		})
+	}
+}
+
+type failingHealthService struct {
+	healthpb.UnimplementedHealthServer
+}
+
+func (failingHealthService) Check(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
+	return nil, Unprocessable("invalid service selection").WithCode("invalid_service").WithMeta("private", "do not export")
+}
+
+func TestGRPCDetailsSurviveTransport(t *testing.T) {
+	t.Parallel()
+	listener := bufconn.Listen(1 << 16)
+	server := grpc.NewServer(grpc.UnaryInterceptor(UnaryServerInterceptor(nil)))
+	healthpb.RegisterHealthServer(server, failingHealthService{})
+	go func() {
+		if err := server.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			t.Error(err)
+		}
+	}()
+	t.Cleanup(server.Stop)
+	conn, err := grpc.NewClient("passthrough:///bufconn", grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err = healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{})
+	if got := From(FromGRPC("health.Check", err)); got == nil || got.Kind != KindUnprocessable || got.PublicCode() != "invalid_service" || len(got.Meta) != 0 {
+		t.Fatalf("unexpected result after RPC transport: %v", got)
+	}
+}
+
+func TestGRPCDoesNotForwardRemoteTextOrUnknownDetails(t *testing.T) {
+	t.Parallel()
+	st, err := status.New(codes.NotFound, "private RPC text").WithDetails(&errdetails.DebugInfo{Detail: "private debug info"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped := fmt.Errorf("private local context: %w", st.Err())
+	out := status.Convert(ToGRPC(wrapped))
+	if out.Code() != codes.NotFound || out.Message() != KindNotFound.DefaultMessage() {
+		t.Fatalf("unexpected public status: %v", out)
+	}
+	for _, detail := range out.Details() {
+		if _, ok := detail.(*errdetails.ErrorInfo); !ok {
+			t.Fatalf("unexpected public detail: %T", detail)
+		}
+	}
+	if e := From(FromGRPC("upstream", wrapped)); e.PublicMessage() != KindNotFound.DefaultMessage() || !errors.Is(e, wrapped) {
+		t.Fatalf("unexpected local classification: %v", e)
+	}
+}
+
+func TestContextFailuresKeepTheirMeaning(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		err  error
+		kind Kind
+		code codes.Code
+	}{
+		{context.Canceled, KindCanceled, codes.Canceled},
+		{context.DeadlineExceeded, KindDeadlineExceeded, codes.DeadlineExceeded},
+	} {
+		wrapped := Wrap("service.wait", fmt.Errorf("waiting: %w", tc.err))
+		if KindOf(wrapped) != tc.kind || !errors.Is(wrapped, tc.err) || status.Code(ToGRPC(wrapped)) != tc.code {
+			t.Fatalf("context error mapped incorrectly: %v", wrapped)
+		}
+	}
+	if err := WrapKind(KindInvalid, "validate", "invalid", nil); err != nil {
+		t.Fatalf("WrapKind(nil) returned a non-nil error: %v", err)
+	}
+}
+
+func TestHTTPOmitsInternalDataAndRecordsCommittedFailures(t *testing.T) {
+	t.Parallel()
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	router := gin.New()
+	router.GET("/bad", Handle(logger, func(_ *gin.Context) error {
+		return Invalid("invalid input").WithMeta("internal", "private metadata")
+	}))
+	router.GET("/committed", Handle(logger, func(c *gin.Context) error {
+		c.String(http.StatusOK, "already sent")
+		return Internal("stream.finish", errors.New("private diagnostic"))
+	}))
+
+	bad := httptest.NewRecorder()
+	router.ServeHTTP(bad, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/bad", nil))
+	if bad.Code != http.StatusBadRequest || strings.Contains(bad.Body.String(), "private") || strings.Contains(bad.Body.String(), `"data"`) {
+		t.Fatalf("unexpected client error response: %d %s", bad.Code, bad.Body.String())
+	}
+	committed := httptest.NewRecorder()
+	router.ServeHTTP(committed, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/committed", nil))
+	if committed.Code != http.StatusOK || committed.Body.String() != "already sent" {
+		t.Fatalf("committed response changed: %d %s", committed.Code, committed.Body.String())
+	}
+	if log := logBuf.String(); !strings.Contains(log, "stream.finish") || strings.Contains(log, "private") {
+		t.Fatalf("unexpected error log: %s", log)
 	}
 }

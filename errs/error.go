@@ -1,25 +1,45 @@
 package errs
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"strings"
 )
+
+const maxRetrySeconds = 1<<31 - 1
+
+var publicCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
 // Error is the structured platform error carrying responsibility classification,
 // optional domain code, internal operation trace, safe public message, and cause chain.
 type Error struct {
-	Kind    Kind
-	Code    string
-	Op      string
-	Message string
-	Meta    map[string]any
-	Cause   error
+	Kind       Kind           `json:"-"`
+	Code       string         `json:"-"`
+	Op         string         `json:"-"`
+	Message    string         `json:"-"` // Explicitly safe client-facing text.
+	Meta       map[string]any `json:"-"` // Internal only; never sent or logged automatically.
+	Cause      error          `json:"-"`
+	RetryAfter int            `json:"-"` // Public retry delay in seconds; only used for KindRateLimited.
+}
+
+// New creates a new structured Error with the given Kind and public message.
+func New(kind Kind, message string) *Error {
+	return &Error{
+		Kind:    kind,
+		Message: message,
+	}
+}
+
+// Newf creates a new structured Error with a formatted public message.
+func Newf(kind Kind, format string, args ...any) *Error {
+	return New(kind, fmt.Sprintf(format, args...))
 }
 
 // Error returns a diagnostic string for internal logs and debugging.
-// It may include Op and Cause and must never be returned verbatim for 5xx responses;
+// It may include Op and Cause and must never be returned verbatim to clients;
 // use PublicMessage when rendering external responses.
 func (e *Error) Error() string {
 	if e == nil {
@@ -61,8 +81,20 @@ func (e *Error) EffectiveCode() string {
 	return e.Kind.String()
 }
 
+// PublicCode returns the safe machine-readable code used at transport boundaries.
+// A server failure never exposes a private domain code.
+func (e *Error) PublicCode() string {
+	if e == nil {
+		return KindInternal.String()
+	}
+	if e.Kind.IsClient() && publicCodePattern.MatchString(e.Code) {
+		return e.Code
+	}
+	return e.Kind.String()
+}
+
 // PublicMessage returns a client-safe message.
-// Server-side errors (KindInternal / KindUnavailable) are always redacted to their generic default.
+// Server-side errors are always redacted to their generic default.
 func (e *Error) PublicMessage() string {
 	if e == nil {
 		return KindInternal.DefaultMessage()
@@ -120,54 +152,27 @@ func (e *Error) clone() *Error {
 		return &Error{Kind: KindInternal}
 	}
 	copied := *e
-	if len(e.Meta) > 0 {
-		copied.Meta = maps.Clone(e.Meta)
-	}
+	copied.Meta = maps.Clone(e.Meta)
 	return &copied
-}
-
-// New creates a new structured Error with the given Kind and public message.
-func New(kind Kind, message string) *Error {
-	return &Error{
-		Kind:    kind,
-		Message: message,
-	}
-}
-
-// Newf creates a new structured Error with a formatted public message.
-func Newf(kind Kind, format string, args ...any) *Error {
-	return New(kind, fmt.Sprintf(format, args...))
 }
 
 // Wrap annotates err with a logical operation name (e.g. "opaque.BeginLogin").
 // If err is nil, Wrap returns nil.
-// If err already wraps an *Error, its Kind, Code, Message, and Meta are preserved
+// If err already wraps an *Error, its classification and details are preserved
 // so inner client/server classification is never accidentally overwritten.
 func Wrap(op string, err error) error {
 	if err == nil {
 		return nil
 	}
-	var inner *Error
-	if errors.As(err, &inner) {
-		return &Error{
-			Kind:    inner.Kind,
-			Code:    inner.Code,
-			Op:      op,
-			Message: inner.Message,
-			Meta:    maps.Clone(inner.Meta),
-			Cause:   err,
-		}
-	}
-	return &Error{
-		Kind:  KindInternal,
-		Op:    op,
-		Cause: err,
-	}
+	e := From(err).clone()
+	e.Op = op
+	e.Cause = err
+	return e
 }
 
 // WrapKind classifies an underlying error under an explicit Kind, operation, and message.
 // If cause is nil, WrapKind returns nil.
-func WrapKind(kind Kind, op, message string, cause error) *Error {
+func WrapKind(kind Kind, op, message string, cause error) error {
 	if cause == nil {
 		return nil
 	}
@@ -219,11 +224,11 @@ func Unprocessable(message string) *Error {
 	return New(KindUnprocessable, message)
 }
 
-// RateLimited constructs a KindRateLimited (429) error with optional retry_after metadata.
+// RateLimited constructs a KindRateLimited error with an optional public retry delay.
 func RateLimited(message string, retryAfterSeconds int) *Error {
 	e := New(KindRateLimited, message)
 	if retryAfterSeconds > 0 {
-		e.Meta = map[string]any{"retry_after": retryAfterSeconds}
+		e.RetryAfter = retryAfterSeconds
 	}
 	return e
 }
@@ -253,13 +258,17 @@ func From(err error) *Error {
 		return nil
 	}
 	var e *Error
-	if errors.As(err, &e) {
+	if errors.As(err, &e) && e != nil {
 		return e
 	}
-	return &Error{
-		Kind:  KindInternal,
-		Cause: err,
+	kind := KindInternal
+	switch {
+	case errors.Is(err, context.Canceled):
+		kind = KindCanceled
+	case errors.Is(err, context.DeadlineExceeded):
+		kind = KindDeadlineExceeded
 	}
+	return &Error{Kind: kind, Cause: err}
 }
 
 // KindOf returns the classified Kind of err, defaulting to KindInternal for unknown errors.
@@ -290,7 +299,7 @@ func Ops(err error) []string {
 	var ops []string
 	for cur := err; cur != nil; {
 		var e *Error
-		if !errors.As(cur, &e) {
+		if !errors.As(cur, &e) || e == nil {
 			break
 		}
 		if e.Op != "" {
