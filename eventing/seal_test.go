@@ -11,11 +11,11 @@ func TestSealAndOpenPayloadBindsEventContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateX25519KeyPair() error = %v", err)
 	}
-	sealer, err := cryptoutil.NewX25519Sealer("mail-2026-01", pub)
+	sealer, err := cryptoutil.NewX25519Sealer("mail-2026-01", pub, "test-domain")
 	if err != nil {
 		t.Fatalf("NewX25519Sealer() error = %v", err)
 	}
-	opener, err := cryptoutil.NewX25519OpenerFromSpec("mail-2026-01:" + cryptoutil.EncodeKey(priv.Bytes()))
+	opener, err := cryptoutil.NewX25519OpenerFromSpec("mail-2026-01:"+cryptoutil.EncodeKey(priv.Bytes()), "test-domain")
 	if err != nil {
 		t.Fatalf("NewX25519OpenerFromSpec() error = %v", err)
 	}

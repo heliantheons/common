@@ -92,17 +92,17 @@ func TestX25519SealAndOpen(t *testing.T) {
 		t.Fatalf("GenerateX25519KeyPair() 2 error = %v", err)
 	}
 
-	sealer1, err := NewX25519SealerFromSpec("mail-2026-01:" + EncodeKey(pub1.Bytes()))
+	sealer1, err := NewX25519SealerFromSpec("mail-2026-01:"+EncodeKey(pub1.Bytes()), "")
 	if err != nil {
 		t.Fatalf("NewX25519SealerFromSpec(1) error = %v", err)
 	}
-	sealer2, err := NewX25519Sealer("mail-2026-02", pub2)
+	sealer2, err := NewX25519Sealer("mail-2026-02", pub2, "")
 	if err != nil {
 		t.Fatalf("NewX25519Sealer(2) error = %v", err)
 	}
 
 	openerSpec := "mail-2026-01:" + EncodeKey(priv1.Bytes()) + ",mail-2026-02:" + EncodeKey(priv2.Bytes())
-	opener, err := NewX25519OpenerFromSpec(openerSpec)
+	opener, err := NewX25519OpenerFromSpec(openerSpec, "")
 	if err != nil {
 		t.Fatalf("NewX25519OpenerFromSpec() error = %v", err)
 	}
@@ -196,19 +196,19 @@ func TestX25519SealAndOpenWithCustomDomain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateX25519KeyPair() error = %v", err)
 	}
-	sealer, err := NewX25519Sealer("k1", pub, WithDomain("my-app:otp"))
+	sealer, err := NewX25519Sealer("k1", pub, "my-app:otp")
 	if err != nil {
 		t.Fatalf("NewX25519Sealer() error = %v", err)
 	}
-	sameDomainOpener, err := NewX25519OpenerFromSpec("k1:"+EncodeKey(priv.Bytes()), WithDomain("my-app:otp"))
+	sameDomainOpener, err := NewX25519OpenerFromSpec("k1:"+EncodeKey(priv.Bytes()), "my-app:otp")
 	if err != nil {
 		t.Fatalf("NewX25519OpenerFromSpec(same) error = %v", err)
 	}
-	otherDomainOpener, err := NewX25519OpenerFromSpec("k1:"+EncodeKey(priv.Bytes()), WithDomain("other-app:otp"))
+	otherDomainOpener, err := NewX25519OpenerFromSpec("k1:"+EncodeKey(priv.Bytes()), "other-app:otp")
 	if err != nil {
 		t.Fatalf("NewX25519OpenerFromSpec(other) error = %v", err)
 	}
-	noDomainOpener, err := NewX25519OpenerFromSpec("k1:" + EncodeKey(priv.Bytes()))
+	noDomainOpener, err := NewX25519OpenerFromSpec("k1:"+EncodeKey(priv.Bytes()), "")
 	if err != nil {
 		t.Fatalf("NewX25519OpenerFromSpec(none) error = %v", err)
 	}

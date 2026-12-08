@@ -106,21 +106,6 @@ func ParseX25519PrivateKey(encoded string) (*ecdh.PrivateKey, error) {
 	return priv, nil
 }
 
-// X25519Option 配置 X25519 密封器与解封器的可选参数。
-type X25519Option func(*x25519Options)
-
-type x25519Options struct {
-	domain string
-}
-
-// WithDomain 设置 HKDF 密钥派生的自定义域隔离标签（可选）。
-// 未设置时仅绑定算法与 kid；设置后密封方与解封方必须传入相同值。
-func WithDomain(domain string) X25519Option {
-	return func(o *x25519Options) {
-		o.domain = strings.TrimSpace(domain)
-	}
-}
-
 // X25519Sealer 基于 X25519 + HKDF-SHA256 + AES-256-GCM 的本地密封器。
 type X25519Sealer struct {
 	keyID        string
@@ -128,8 +113,9 @@ type X25519Sealer struct {
 	domain       string
 }
 
-// NewX25519Sealer 使用接收方 kid 与 X25519 公钥构造密封器。
-func NewX25519Sealer(keyID string, recipientPub *ecdh.PublicKey, opts ...X25519Option) (*X25519Sealer, error) {
+// NewX25519Sealer 使用接收方 kid、X25519 公钥与可选 HKDF 域隔离标签 domain 构造密封器。
+// domain 留空时 HKDF info 仅绑定算法与 kid；非空时密封方与解封方必须传入相同值。
+func NewX25519Sealer(keyID string, recipientPub *ecdh.PublicKey, domain string) (*X25519Sealer, error) {
 	if err := ValidateKeyID(keyID); err != nil {
 		return nil, err
 	}
@@ -140,16 +126,15 @@ func NewX25519Sealer(keyID string, recipientPub *ecdh.PublicKey, opts ...X25519O
 	if err != nil {
 		return nil, fmt.Errorf("%w: copy x25519 public key: %w", ErrInvalidKey, err)
 	}
-	cfg := resolveX25519Options(opts)
 	return &X25519Sealer{
 		keyID:        strings.TrimSpace(keyID),
 		recipientPub: pubCopy,
-		domain:       cfg.domain,
+		domain:       strings.TrimSpace(domain),
 	}, nil
 }
 
-// NewX25519SealerFromSpec 从 "kid:base64url_pub" 配置构造密封器。
-func NewX25519SealerFromSpec(spec string, opts ...X25519Option) (*X25519Sealer, error) {
+// NewX25519SealerFromSpec 从 "kid:base64url_pub" 配置与可选 HKDF 域隔离标签 domain 构造密封器。
+func NewX25519SealerFromSpec(spec, domain string) (*X25519Sealer, error) {
 	kid, encoded, err := ParseKeySpec(spec)
 	if err != nil {
 		return nil, err
@@ -158,7 +143,7 @@ func NewX25519SealerFromSpec(spec string, opts ...X25519Option) (*X25519Sealer, 
 	if err != nil {
 		return nil, fmt.Errorf("x25519 public key %q: %w", kid, err)
 	}
-	return NewX25519Sealer(kid, pub, opts...)
+	return NewX25519Sealer(kid, pub, domain)
 }
 
 // KeyID 返回接收方密钥标识。
@@ -213,8 +198,9 @@ type X25519Opener struct {
 	domain      string
 }
 
-// NewX25519Opener 从 kid -> X25519 私钥映射构造解封器。
-func NewX25519Opener(privateKeys map[string]*ecdh.PrivateKey, opts ...X25519Option) (*X25519Opener, error) {
+// NewX25519Opener 从 kid -> X25519 私钥映射与可选 HKDF 域隔离标签 domain 构造解封器。
+// domain 必须与对应密封器传入的值一致。
+func NewX25519Opener(privateKeys map[string]*ecdh.PrivateKey, domain string) (*X25519Opener, error) {
 	if len(privateKeys) == 0 {
 		return nil, fmt.Errorf("%w: at least one x25519 private key is required", ErrInvalidKey)
 	}
@@ -232,15 +218,14 @@ func NewX25519Opener(privateKeys map[string]*ecdh.PrivateKey, opts ...X25519Opti
 		}
 		copied[strings.TrimSpace(kid)] = privCopy
 	}
-	cfg := resolveX25519Options(opts)
 	return &X25519Opener{
 		privateKeys: copied,
-		domain:      cfg.domain,
+		domain:      strings.TrimSpace(domain),
 	}, nil
 }
 
-// NewX25519OpenerFromSpec 从 "kid1:priv1,kid2:priv2" 配置构造解封器。
-func NewX25519OpenerFromSpec(spec string, opts ...X25519Option) (*X25519Opener, error) {
+// NewX25519OpenerFromSpec 从 "kid1:priv1,kid2:priv2" 配置与可选 HKDF 域隔离标签 domain 构造解封器。
+func NewX25519OpenerFromSpec(spec, domain string) (*X25519Opener, error) {
 	rawMap, err := ParseKeyMap(spec)
 	if err != nil {
 		return nil, err
@@ -253,7 +238,7 @@ func NewX25519OpenerFromSpec(spec string, opts ...X25519Option) (*X25519Opener, 
 		}
 		keys[kid] = priv
 	}
-	return NewX25519Opener(keys, opts...)
+	return NewX25519Opener(keys, domain)
 }
 
 // Open 解封 SealedBox 并验证信封元数据与调用方 AAD。
@@ -341,14 +326,4 @@ func appendLenPrefixed(dst, item []byte) []byte {
 	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(item)))
 	dst = append(dst, lenBuf[:]...)
 	return append(dst, item...)
-}
-
-func resolveX25519Options(opts []X25519Option) x25519Options {
-	var resolved x25519Options
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&resolved)
-		}
-	}
-	return resolved
 }
