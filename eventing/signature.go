@@ -31,8 +31,6 @@ const (
 	DefaultMaxClockSkew = 5 * time.Minute
 	// DefaultMaxDeliveryBytes 消费端验签中间件允许读取的最大请求体字节数
 	DefaultMaxDeliveryBytes int64 = 256 * 1024
-
-	deliverySignaturePrefix = "keryx-delivery-v1"
 )
 
 var (
@@ -244,8 +242,6 @@ func canonicalHost(raw string, isTLS bool) string {
 func canonicalDeliveryMessage(method, host, requestURI, timestamp string, body []byte) []byte {
 	sum := sha256.Sum256(body)
 	var b strings.Builder
-	b.WriteString(deliverySignaturePrefix)
-	b.WriteByte('\n')
 	b.WriteString(strings.ToUpper(strings.TrimSpace(method)))
 	b.WriteByte('\n')
 	b.WriteString(host)

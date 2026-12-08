@@ -47,7 +47,7 @@ func TestEd25519SignAndVerifyRotation(t *testing.T) {
 		t.Fatalf("NewEd25519VerifierFromSpec() error = %v", err)
 	}
 
-	msg := []byte("keryx-delivery-v1\nPOST\nchaos:18000\n/events/mail\n1765160000\nabc")
+	msg := []byte("POST\nservice.internal:18000\n/events/mail\n1765160000\nabc")
 	sig1, err := signer1.Sign(t.Context(), msg)
 	if err != nil {
 		t.Fatalf("signer1.Sign() error = %v", err)
@@ -108,7 +108,7 @@ func TestX25519SealAndOpen(t *testing.T) {
 	}
 
 	plaintext := []byte(`{"code":"482910","scene":"otp_login"}`)
-	aad := []byte("aegis|com.heliantheons.challenge.email-code.initiated|evt-1|ch-1")
+	aad := []byte("source-a|event.type|evt-1|sub-1")
 
 	box1, err := sealer1.Seal(t.Context(), plaintext, aad)
 	if err != nil {
@@ -188,6 +188,48 @@ func TestX25519SealAndOpen(t *testing.T) {
 	}
 	if _, err := opener.Open(canceledCtx, box1, aad); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Open(canceled) err = %v, want context.Canceled", err)
+	}
+}
+
+func TestX25519SealAndOpenWithCustomDomain(t *testing.T) {
+	pub, priv, err := GenerateX25519KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateX25519KeyPair() error = %v", err)
+	}
+	sealer, err := NewX25519Sealer("k1", pub, WithDomain("my-app:otp"))
+	if err != nil {
+		t.Fatalf("NewX25519Sealer() error = %v", err)
+	}
+	sameDomainOpener, err := NewX25519OpenerFromSpec("k1:"+EncodeKey(priv.Bytes()), WithDomain("my-app:otp"))
+	if err != nil {
+		t.Fatalf("NewX25519OpenerFromSpec(same) error = %v", err)
+	}
+	otherDomainOpener, err := NewX25519OpenerFromSpec("k1:"+EncodeKey(priv.Bytes()), WithDomain("other-app:otp"))
+	if err != nil {
+		t.Fatalf("NewX25519OpenerFromSpec(other) error = %v", err)
+	}
+	noDomainOpener, err := NewX25519OpenerFromSpec("k1:" + EncodeKey(priv.Bytes()))
+	if err != nil {
+		t.Fatalf("NewX25519OpenerFromSpec(none) error = %v", err)
+	}
+
+	plaintext := []byte(`{"code":"123456"}`)
+	box, err := sealer.Seal(t.Context(), plaintext, nil)
+	if err != nil {
+		t.Fatalf("Seal() error = %v", err)
+	}
+	got, err := sameDomainOpener.Open(t.Context(), box, nil)
+	if err != nil {
+		t.Fatalf("Open(same domain) error = %v", err)
+	}
+	if !bytes.Equal(got, plaintext) {
+		t.Fatalf("Open(same domain) = %q, want %q", got, plaintext)
+	}
+	if _, err := otherDomainOpener.Open(t.Context(), box, nil); !errors.Is(err, ErrDecryptFailed) {
+		t.Fatalf("Open(other domain) err = %v, want ErrDecryptFailed", err)
+	}
+	if _, err := noDomainOpener.Open(t.Context(), box, nil); !errors.Is(err, ErrDecryptFailed) {
+		t.Fatalf("Open(no domain) err = %v, want ErrDecryptFailed", err)
 	}
 }
 
