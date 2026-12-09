@@ -13,19 +13,19 @@ import (
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/gin-gonic/gin"
 
-	cryptoutil "github.com/heliantheons/common/crypto"
+	"github.com/heliantheons/common/crypto/asymmetric"
 )
 
 func TestSignAndVerifyRequest(t *testing.T) {
-	pub, priv, err := cryptoutil.GenerateEd25519KeyPair()
+	pub, priv, err := asymmetric.GenerateEd25519KeyPair()
 	if err != nil {
 		t.Fatalf("GenerateEd25519KeyPair() error = %v", err)
 	}
-	signer, err := cryptoutil.NewEd25519Signer("evt-key-1", priv)
+	signer, err := asymmetric.NewEd25519Signer("evt-key-1", priv)
 	if err != nil {
 		t.Fatalf("NewEd25519Signer() error = %v", err)
 	}
-	verifier, err := cryptoutil.NewEd25519VerifierFromSpec("evt-key-1:" + cryptoutil.EncodeKey(pub))
+	verifier, err := asymmetric.NewEd25519VerifierFromSpec("evt-key-1:" + asymmetric.EncodeKey(pub))
 	if err != nil {
 		t.Fatalf("NewEd25519VerifierFromSpec() error = %v", err)
 	}
@@ -77,15 +77,15 @@ func TestSignAndVerifyRequest(t *testing.T) {
 func TestVerifyGinMiddlewarePreservesCloudEventBody(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	pub, priv, err := cryptoutil.GenerateEd25519KeyPair()
+	pub, priv, err := asymmetric.GenerateEd25519KeyPair()
 	if err != nil {
 		t.Fatalf("GenerateEd25519KeyPair() error = %v", err)
 	}
-	signer, err := cryptoutil.NewEd25519Signer("evt-key-1", priv)
+	signer, err := asymmetric.NewEd25519Signer("evt-key-1", priv)
 	if err != nil {
 		t.Fatalf("NewEd25519Signer() error = %v", err)
 	}
-	verifier, err := cryptoutil.NewEd25519VerifierFromSpec("evt-key-1:" + cryptoutil.EncodeKey(pub))
+	verifier, err := asymmetric.NewEd25519VerifierFromSpec("evt-key-1:" + asymmetric.EncodeKey(pub))
 	if err != nil {
 		t.Fatalf("NewEd25519VerifierFromSpec() error = %v", err)
 	}
@@ -154,15 +154,15 @@ func TestVerifyGinMiddlewarePreservesCloudEventBody(t *testing.T) {
 }
 
 func TestVerifyHTTPMiddlewareAndDefaultPortNormalization(t *testing.T) {
-	pub, priv, err := cryptoutil.GenerateEd25519KeyPair()
+	pub, priv, err := asymmetric.GenerateEd25519KeyPair()
 	if err != nil {
 		t.Fatalf("GenerateEd25519KeyPair() error = %v", err)
 	}
-	signer, err := cryptoutil.NewEd25519Signer("k1", priv)
+	signer, err := asymmetric.NewEd25519Signer("k1", priv)
 	if err != nil {
 		t.Fatalf("NewEd25519Signer() error = %v", err)
 	}
-	verifier, err := cryptoutil.NewEd25519VerifierFromSpec("k1:" + cryptoutil.EncodeKey(pub))
+	verifier, err := asymmetric.NewEd25519VerifierFromSpec("k1:" + asymmetric.EncodeKey(pub))
 	if err != nil {
 		t.Fatalf("NewEd25519VerifierFromSpec() error = %v", err)
 	}

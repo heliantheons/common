@@ -8,32 +8,32 @@ import (
 	"fmt"
 	"strings"
 
-	cryptoutil "github.com/heliantheons/common/crypto"
+	"github.com/heliantheons/common/crypto/asymmetric"
 )
 
-// SealPayload 使用 cryptoutil.Sealer 将事件中的敏感业务载荷（如 OTP 验证码）密封为加密信封，
+// SealPayload 使用 asymmetric.Sealer 将事件中的敏感业务载荷（如 OTP 验证码）密封为加密信封，
 // 并自动将 CloudEvent 的 (source, type, id, subject) 绑定为 AAD，防止密文跨事件挪用。
-func SealPayload(ctx context.Context, sealer cryptoutil.Sealer, ev Event, payload any) (cryptoutil.Envelope, error) {
+func SealPayload(ctx context.Context, sealer asymmetric.Sealer, ev Event, payload any) (asymmetric.Envelope, error) {
 	if sealer == nil {
-		return cryptoutil.Envelope{}, errors.New("eventing: sealer is required")
+		return asymmetric.Envelope{}, errors.New("eventing: sealer is required")
 	}
 	aad, err := eventSealAAD(ev)
 	if err != nil {
-		return cryptoutil.Envelope{}, err
+		return asymmetric.Envelope{}, err
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return cryptoutil.Envelope{}, fmt.Errorf("eventing: marshal sealed payload: %w", err)
+		return asymmetric.Envelope{}, fmt.Errorf("eventing: marshal sealed payload: %w", err)
 	}
 	env, err := sealer.Seal(ctx, raw, aad)
 	if err != nil {
-		return cryptoutil.Envelope{}, fmt.Errorf("eventing: seal payload: %w", err)
+		return asymmetric.Envelope{}, fmt.Errorf("eventing: seal payload: %w", err)
 	}
 	return env, nil
 }
 
-// OpenPayload 使用 cryptoutil.Opener 解封事件中的加密信封并校验 CloudEvent 上下文 AAD。
-func OpenPayload(ctx context.Context, opener cryptoutil.Opener, ev Event, env cryptoutil.Envelope, dst any) error {
+// OpenPayload 使用 asymmetric.Opener 解封事件中的加密信封并校验 CloudEvent 上下文 AAD。
+func OpenPayload(ctx context.Context, opener asymmetric.Opener, ev Event, env asymmetric.Envelope, dst any) error {
 	if opener == nil {
 		return errors.New("eventing: opener is required")
 	}
