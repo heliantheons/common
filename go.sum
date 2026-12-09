@@ -82,6 +82,12 @@ github.com/grpc-ecosystem/grpc-gateway/v2 v2.29.0 h1:5VipnvEpbqr2gA2VbM+nYVbkIF2
 github.com/grpc-ecosystem/grpc-gateway/v2 v2.29.0/go.mod h1:Hyl3n6Twe1hvtd9XUXDec4pTvgMSEixRuQKPTMH2bNs=
 github.com/hashicorp/go-version v1.6.0 h1:feTTfFNnjP967rlCxM/I9g701jU+RN74YKx2mOkIeek=
 github.com/hashicorp/go-version v1.6.0/go.mod h1:fltr4n8CU8Ke44wwGCBoEymUuxUHl09ZGVZPK5anwXA=
+github.com/heliantheons/common/crypto/asymmetric v0.1.0 h1:2splEDeDy7nFu538l/ILvM1Am8Im5Nnj/4ELOl+xOUI=
+github.com/heliantheons/common/crypto/asymmetric v0.1.0/go.mod h1:aQRxKAdlhxNDxX4gz7PltVwIROWWtM1EMwG/YOsbZSI=
+github.com/heliantheons/common/crypto/kdf v0.1.0 h1:KBnbLJszxnY+pUUUDhQkwOadb4EFX2wc0L9kY5rCiyg=
+github.com/heliantheons/common/crypto/kdf v0.1.0/go.mod h1:8U4DuxcxAlcden/24fceaA62QZTAxsJRDSu0o5lOy6o=
+github.com/heliantheons/common/crypto/symmetric v0.1.0 h1:dTt6LZ32aQf2SkNkAQdQqtcssYSdg51pb12iYGBaQxc=
+github.com/heliantheons/common/crypto/symmetric v0.1.0/go.mod h1:s+tEFJckRMxtLPO/EgcKHg4uJ5byN/rzgdd7tm96eEA=
 github.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=
 github.com/jackc/pgpassfile v1.0.0/go.mod h1:CEx0iS5ambNFdcRtxPj5JhEz+xB6uRky5eyVu/W2HEg=
 github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 h1:iCEnooe7UlwOQYpKFhBabPMi4aNAfoODPEFNiAnClxo=

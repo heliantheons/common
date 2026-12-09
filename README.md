@@ -6,7 +6,7 @@ The platform-facing packages are intentionally small:
 
 - `log`: independent `log/slog` JSON loggers with trace/span correlation.
 - `metric`: independent Prometheus registries and safe custom metric helpers.
-- `crypto`: existing shared import path, kept for current consumers during migration.
+- `crypto`: deprecated compatibility API for existing consumers; new code imports the specific modules below.
 - `crypto/symmetric`, `crypto/asymmetric`, `crypto/kdf`, and `crypto/password`: independently versioned [cryptography modules](docs/crypto-modules.md).
 - `eventing`: config-driven CloudEvents v1.0 HTTP publisher (`[eventing] endpoint / source / timeout`), event delivery request signing/verification middlewares (`X-Event-*`), and event-context-bound `SealPayload`/`OpenPayload` helpers.
 - `errs`: transport-independent error model (`Kind`, `Message`, `Cause`) with HTTP/Gin and gRPC boundary adapters.

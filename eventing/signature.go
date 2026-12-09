@@ -16,7 +16,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	cryptoutil "github.com/heliantheons/common/crypto"
+	"github.com/heliantheons/common/crypto/asymmetric"
 )
 
 const (
@@ -55,7 +55,7 @@ type VerifyOptions struct {
 }
 
 // SignRequest 使用指定 Signer 对出站事件投递 HTTP 请求进行规范签名，并写入签名头。
-func SignRequest(ctx context.Context, signer cryptoutil.Signer, req *http.Request, body []byte, now time.Time) error {
+func SignRequest(ctx context.Context, signer asymmetric.Signer, req *http.Request, body []byte, now time.Time) error {
 	if signer == nil {
 		return errors.New("eventing: signer is required")
 	}
@@ -74,12 +74,12 @@ func SignRequest(ctx context.Context, signer cryptoutil.Signer, req *http.Reques
 	}
 	req.Header.Set(HeaderKeyID, signer.KeyID())
 	req.Header.Set(HeaderTimestamp, ts)
-	req.Header.Set(HeaderSignature, cryptoutil.EncodeKey(sig))
+	req.Header.Set(HeaderSignature, asymmetric.EncodeKey(sig))
 	return nil
 }
 
 // VerifyRequest 校验事件投递请求的签名与时间戳防重放窗口。
-func VerifyRequest(ctx context.Context, verifier cryptoutil.Verifier, req *http.Request, body []byte, opts VerifyOptions) error {
+func VerifyRequest(ctx context.Context, verifier asymmetric.Verifier, req *http.Request, body []byte, opts VerifyOptions) error {
 	if verifier == nil {
 		return errors.New("eventing: verifier is required")
 	}
@@ -113,7 +113,7 @@ func VerifyRequest(ctx context.Context, verifier cryptoutil.Verifier, req *http.
 		return ErrSignatureExpired
 	}
 
-	sigBytes, err := cryptoutil.DecodeKey(rawSig)
+	sigBytes, err := asymmetric.DecodeKey(rawSig)
 	if err != nil {
 		return ErrInvalidSignature
 	}
@@ -127,7 +127,7 @@ func VerifyRequest(ctx context.Context, verifier cryptoutil.Verifier, req *http.
 
 // VerifyHTTPMiddleware 返回校验事件投递签名的标准 net/http 中间件。
 // 验签通过后将请求体完整回填至 r.Body 供下游解析 CloudEvent。
-func VerifyHTTPMiddleware(verifier cryptoutil.Verifier, opts VerifyOptions, next http.Handler) http.Handler {
+func VerifyHTTPMiddleware(verifier asymmetric.Verifier, opts VerifyOptions, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := readBoundedBody(r, opts.MaxBodyBytes)
 		if err != nil {
@@ -150,7 +150,7 @@ func VerifyHTTPMiddleware(verifier cryptoutil.Verifier, opts VerifyOptions, next
 
 // VerifyGinMiddleware 返回挂载在业务服务 /events 路由组上的事件投递验签 Gin 中间件。
 // 验签通过后将请求体完整回填至 c.Request.Body 供下游读取 CloudEvent。
-func VerifyGinMiddleware(verifier cryptoutil.Verifier, opts VerifyOptions) gin.HandlerFunc {
+func VerifyGinMiddleware(verifier asymmetric.Verifier, opts VerifyOptions) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		body, err := readBoundedBody(c.Request, opts.MaxBodyBytes)
 		if err != nil {

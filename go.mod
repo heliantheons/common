@@ -8,6 +8,9 @@ require (
 	github.com/gin-gonic/gin v1.12.0
 	github.com/go-json-experiment/json v0.0.0-20260214004413-d219187c3433
 	github.com/google/uuid v1.6.0
+	github.com/heliantheons/common/crypto/asymmetric v0.1.0
+	github.com/heliantheons/common/crypto/kdf v0.1.0
+	github.com/heliantheons/common/crypto/symmetric v0.1.0
 	github.com/knadh/smtppool/v2 v2.0.2
 	github.com/panjf2000/ants/v2 v2.11.5
 	github.com/prometheus/client_golang v1.24.1
