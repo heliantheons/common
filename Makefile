@@ -1,15 +1,18 @@
+MODULES := . crypto/symmetric crypto/asymmetric crypto/kdf crypto/password
 GOLANGCI_LINT ?= golangci-lint
+
+export GOWORK := off
 
 .PHONY: test lint fmt tidy
 
 test:
-	go test ./...
+	@set -e; for module in $(MODULES); do (cd "$$module" && go test ./...); done
 
 lint:
-	$(GOLANGCI_LINT) run ./...
+	@set -e; for module in $(MODULES); do (cd "$$module" && $(GOLANGCI_LINT) run ./...); done
 
 fmt:
-	go fmt ./...
+	@set -e; for module in $(MODULES); do (cd "$$module" && go fmt ./...); done
 
 tidy:
-	go mod tidy
+	@set -e; for module in $(MODULES); do (cd "$$module" && go mod tidy); done
