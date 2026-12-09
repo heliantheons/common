@@ -8,10 +8,12 @@ package throttle
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
 
+	"github.com/heliantheons/common/errs"
 	"github.com/heliantheons/common/helpers"
 	"github.com/heliantheons/common/redis"
 )
@@ -133,6 +135,9 @@ type Throttler struct {
 
 // NewThrottler 创建节流器
 func NewThrottler(redis redis.Client) *Throttler {
+	if redis == nil {
+		panic("throttle: redis client is required")
+	}
 	return &Throttler{redis: redis}
 }
 
@@ -178,32 +183,9 @@ func (t *Throttler) Peek(ctx context.Context, key string, limits map[string]int)
 
 	result, err := t.redis.Eval(ctx, peekScript, []string{key}, args...)
 	if err != nil {
-		return nil, fmt.Errorf("throttle peek failed: %w", err)
+		return nil, errs.Internal(fmt.Errorf("throttle peek: %w", err))
 	}
-
-	vals, ok := result.([]interface{})
-	if !ok || len(vals) < 3 {
-		return nil, fmt.Errorf("unexpected throttle peek result: %v", result)
-	}
-
-	allowed := toInt64(vals[0]) == 1
-	rejectedIdx := toInt64(vals[1])
-	oldestMs := toInt64(vals[2])
-
-	r := &Result{Allowed: allowed}
-
-	if !allowed && rejectedIdx > 0 && int(rejectedIdx) <= n {
-		w := windows[rejectedIdx-1]
-		if oldestMs > 0 {
-			elapsed := nowMs - oldestMs
-			remaining := w.window.Milliseconds() - elapsed
-			if remaining > 0 {
-				r.RetryAfter = int(remaining/1000) + 1
-			}
-		}
-	}
-
-	return r, nil
+	return parseRateResult(result, windows, nowMs)
 }
 
 // Allow 多窗口检查并写入（如 {"1m": 1, "1h": 10, "24h": 20}）
@@ -244,32 +226,9 @@ func (t *Throttler) Allow(ctx context.Context, key string, limits map[string]int
 
 	result, err := t.redis.Eval(ctx, allowScript, []string{key}, args...)
 	if err != nil {
-		return nil, fmt.Errorf("throttle check failed: %w", err)
+		return nil, errs.Internal(fmt.Errorf("throttle allow: %w", err))
 	}
-
-	vals, ok := result.([]interface{})
-	if !ok || len(vals) < 3 {
-		return nil, fmt.Errorf("unexpected throttle result: %v", result)
-	}
-
-	allowed := toInt64(vals[0]) == 1
-	rejectedIdx := toInt64(vals[1])
-	oldestMs := toInt64(vals[2])
-
-	r := &Result{Allowed: allowed}
-
-	if !allowed && rejectedIdx > 0 && int(rejectedIdx) <= n {
-		w := windows[rejectedIdx-1]
-		if oldestMs > 0 {
-			elapsed := nowMs - oldestMs
-			remaining := w.window.Milliseconds() - elapsed
-			if remaining > 0 {
-				r.RetryAfter = int(remaining/1000) + 1
-			}
-		}
-	}
-
-	return r, nil
+	return parseRateResult(result, windows, nowMs)
 }
 
 // Count 只读统计指定窗口内的记录数（不写入）
@@ -281,10 +240,9 @@ func (t *Throttler) Count(ctx context.Context, key string, window time.Duration)
 		windowStartMs,
 	)
 	if err != nil {
-		return 0, fmt.Errorf("throttle count failed: %w", err)
+		return 0, errs.Internal(fmt.Errorf("throttle count: %w", err))
 	}
-
-	return toInt64(result), nil
+	return parseCount(result, 0)
 }
 
 // Record 记录一次事件，返回指定窗口内的总次数
@@ -300,10 +258,9 @@ func (t *Throttler) Record(ctx context.Context, key string, window time.Duration
 		windowStartMs, nowMs, member, ttlSec,
 	)
 	if err != nil {
-		return 0, fmt.Errorf("throttle record failed: %w", err)
+		return 0, errs.Internal(fmt.Errorf("throttle record: %w", err))
 	}
-
-	return toInt64(result), nil
+	return parseCount(result, 1)
 }
 
 // ==================== 辅助函数 ====================
@@ -315,6 +272,9 @@ func parseAndSortWindows(limits map[string]int) ([]windowLimit, error) {
 		d, err := parseDuration(raw)
 		if err != nil {
 			return nil, fmt.Errorf("invalid window %q: %w", raw, err)
+		}
+		if d <= 0 || limit < 0 {
+			return nil, fmt.Errorf("throttle window %q requires a positive duration and non-negative limit", raw)
 		}
 		windows = append(windows, windowLimit{window: d, limit: limit})
 	}
@@ -337,16 +297,35 @@ func parseDuration(s string) (time.Duration, error) {
 	return 0, fmt.Errorf("unsupported duration format: %s", s)
 }
 
-// toInt64 将 Lua 返回值转换为 int64
-func toInt64(v interface{}) int64 {
-	switch n := v.(type) {
-	case int64:
-		return n
-	case int:
-		return int64(n)
-	case float64:
-		return int64(n)
-	default:
-		return 0
+// parseRateResult 校验 Lua 返回的决策，避免把不完整的响应当成成功或限流。
+func parseRateResult(raw any, windows []windowLimit, nowMs int64) (*Result, error) {
+	values, ok := raw.([]any)
+	if !ok || len(values) != 3 {
+		return nil, fmt.Errorf("unexpected throttle rate reply shape: %T", raw)
 	}
+	allowed, okAllowed := values[0].(int64)
+	index, okIndex := values[1].(int64)
+	oldest, okOldest := values[2].(int64)
+	if !okAllowed || !okIndex || !okOldest {
+		return nil, fmt.Errorf("unexpected throttle rate reply fields: %T, %T, %T", values[0], values[1], values[2])
+	}
+	if allowed == 1 && index == -1 && oldest == 0 {
+		return &Result{Allowed: true}, nil
+	}
+	if allowed != 0 || index < 1 || index > int64(len(windows)) || oldest < 0 {
+		return nil, errors.New("invalid throttle rate decision")
+	}
+	windowMs := windows[index-1].window.Milliseconds()
+	if oldest == 0 { // 零额度策略无最早记录，按窗口给出重试等待时间。
+		oldest = nowMs
+	}
+	return &Result{RetryAfter: int(max(1, (windowMs-(nowMs-oldest)+999)/1000))}, nil
+}
+
+func parseCount(raw any, minCount int64) (int64, error) {
+	count, ok := raw.(int64)
+	if !ok || count < minCount {
+		return 0, fmt.Errorf("invalid throttle count reply: %T", raw)
+	}
+	return count, nil
 }

@@ -1,13 +1,13 @@
 // Package accessctl 提供基于 throttle 的访问控制管理器。
 //
-// 两种能力：
-//   - 频率限流（ProbeRate）：控制请求速率，使用 Policy.Limits
-//   - 验证计数（Strike）：记录一次验证失败并根据计数决定是否限流
+//   - 频率限流（ProbeRate）：检查并记录请求频率。
+//   - 失败限流（ProbeFailure、Strike）：检查并记录认证失败。
 package accessctl
 
 import (
 	"context"
-	"log/slog"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/heliantheons/common/throttle"
@@ -22,7 +22,7 @@ const (
 )
 
 // Policy 访问控制策略
-// ProbeRate 使用 Key + Limits；Strike 使用 Key + Window + Threshold
+// ProbeRate 使用 Key + Limits；ProbeFailure 和 Strike 使用 Key + Window + Threshold。
 type Policy struct {
 	Key       string         // 维度 key
 	Limits    map[string]int // 频率限流：窗口 → 上限，如 {"1m": 1, "24h": 10}
@@ -53,97 +53,92 @@ func (p *Policy) ThrottleAt(threshold int) *Policy {
 	return p
 }
 
-// ==================== Manager ====================
-
-// Manager 访问控制管理器
-// 底层依赖 throttle.Throttler，提供频率限流和验证计数两种能力
+// Manager 统一执行限流策略；任何底层错误都交给调用方处理。
 type Manager struct {
 	throttler *throttle.Throttler
-	logger    *slog.Logger
 }
 
-// NewManager 创建访问控制管理器
-func NewManager(t *throttle.Throttler, loggers ...*slog.Logger) *Manager {
-	var logger *slog.Logger
-	if len(loggers) > 0 {
-		logger = loggers[0]
+// NewManager 创建访问控制管理器。throttler 是必需依赖。
+func NewManager(throttler *throttle.Throttler) *Manager {
+	if throttler == nil {
+		panic("accessctl: throttler is required")
 	}
-	return &Manager{throttler: t, logger: logger}
+	return &Manager{throttler: throttler}
 }
 
-// ProbeRate 检查频率限流（AND 语义：全部通过才放行）
-// 使用 Policy.Key + Policy.Limits
-// 返回 0 表示放行，>0 为需要等待的秒数
-func (m *Manager) ProbeRate(ctx context.Context, policies ...*Policy) int {
-	if m == nil || m.throttler == nil || len(policies) == 0 {
-		return 0
-	}
-
-	valid := make([]*Policy, 0, len(policies))
+// ProbeRate 检查并记录请求频率。无策略时不限制；多个策略必须全部通过。
+// 仅在 err 为 nil 时，retryAfter 为 0 表示放行，大于 0 表示确定超限。
+// 每个维度独立写入；后续维度写失败时，已写入的计数不会回滚。
+func (m *Manager) ProbeRate(ctx context.Context, policies ...*Policy) (retryAfter int, err error) {
 	for _, p := range policies {
-		if p != nil && p.Key != "" && len(p.Limits) > 0 {
-			valid = append(valid, p)
+		if p == nil || p.Key == "" || len(p.Limits) == 0 {
+			return 0, errors.New("accessctl: rate policy requires a key and limits")
 		}
 	}
-	if len(valid) == 0 {
-		return 0
+	if len(policies) > 1 {
+		for _, p := range policies {
+			result, err := m.throttler.Peek(ctx, p.Key, p.Limits)
+			if err != nil {
+				return 0, fmt.Errorf("check request rate: %w", err)
+			}
+			if !result.Allowed {
+				return max(1, result.RetryAfter), nil
+			}
+		}
 	}
-
-	// Peek 全部策略（只读）
-	for _, p := range valid {
-		r, err := m.throttler.Peek(ctx, p.Key, p.Limits)
+	for _, p := range policies {
+		result, err := m.throttler.Allow(ctx, p.Key, p.Limits)
 		if err != nil {
-			m.warn(ctx, "access control rate probe failed", "key", p.Key, "error", err)
-			continue
+			return 0, fmt.Errorf("record request rate: %w", err)
 		}
-		if !r.Allowed {
-			return r.RetryAfter
-		}
-	}
-
-	// 全部通过，逐个 Allow 写入
-	for _, p := range valid {
-		r, err := m.throttler.Allow(ctx, p.Key, p.Limits)
-		if err != nil {
-			m.warn(ctx, "access control rate update failed", "key", p.Key, "error", err)
-			continue
-		}
-		if !r.Allowed {
-			return r.RetryAfter
+		if !result.Allowed {
+			return max(1, result.RetryAfter), nil
 		}
 	}
-
-	return 0
+	return 0, nil
 }
 
-// Strike 记录一次验证失败并根据当前计数返回限流决策
-// 认证失败后调用，达到阈值时返回 ACRateLimited + retryAfter 秒数
-// 使用 Policy.Key + Policy.Window + Policy.Threshold
-func (m *Manager) Strike(ctx context.Context, policy *Policy) (ACAction, int) {
-	if m == nil || m.throttler == nil || policy == nil {
-		return ACAllowed, 0
+// ProbeFailure 检查已有失败计数，不增加计数。返回语义与 ProbeRate 一致。
+func (m *Manager) ProbeFailure(ctx context.Context, policy *Policy) (retryAfter int, err error) {
+	if err := validateFailurePolicy(policy); err != nil {
+		return 0, err
 	}
-
-	retryAfter := int(policy.Window.Seconds())
-
 	if policy.Threshold == 0 {
-		return ACRateLimited, retryAfter
+		return max(1, int(policy.Window.Seconds())), nil
 	}
+	result, err := m.throttler.Peek(ctx, policy.Key, map[string]int{policy.Window.String(): policy.Threshold})
+	if err != nil {
+		return 0, fmt.Errorf("check failure limit: %w", err)
+	}
+	if !result.Allowed {
+		return max(1, result.RetryAfter), nil
+	}
+	return 0, nil
+}
 
+// Strike 记录一次验证失败；达到阈值时返回 ACRateLimited 和等待秒数。
+// 返回错误时，调用方不得使用 action 或 retryAfter。
+func (m *Manager) Strike(ctx context.Context, policy *Policy) (action ACAction, retryAfter int, err error) {
+	if err := validateFailurePolicy(policy); err != nil {
+		return 0, 0, err
+	}
+	retryAfter = max(1, int(policy.Window.Seconds()))
+	if policy.Threshold == 0 {
+		return ACRateLimited, retryAfter, nil
+	}
 	count, err := m.throttler.Record(ctx, policy.Key, policy.Window)
 	if err != nil {
-		m.warn(ctx, "access control strike update failed", "key", policy.Key, "error", err)
-		return ACAllowed, 0
+		return 0, 0, fmt.Errorf("record failure: %w", err)
 	}
-
-	if policy.Threshold > 0 && count >= int64(policy.Threshold) {
-		return ACRateLimited, retryAfter
+	if count >= int64(policy.Threshold) {
+		return ACRateLimited, retryAfter, nil
 	}
-	return ACAllowed, 0
+	return ACAllowed, 0, nil
 }
 
-func (m *Manager) warn(ctx context.Context, message string, args ...any) {
-	if m.logger != nil {
-		m.logger.WarnContext(ctx, message, args...)
+func validateFailurePolicy(policy *Policy) error {
+	if policy == nil || policy.Key == "" || policy.Window <= 0 || policy.Threshold < 0 {
+		return errors.New("accessctl: failure policy requires a key, positive window, and non-negative threshold")
 	}
+	return nil
 }
