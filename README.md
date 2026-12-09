@@ -2,11 +2,12 @@
 
 Shared Go packages used by the Helios services. This repository is for code that is independent of a product domain: configuration, database and Redis clients, logging, pagination, patch handling, mail, throttling, and small infrastructure helpers.
 
-The platform-facing packages are intentionally flat:
+The platform-facing packages are intentionally small:
 
 - `log`: independent `log/slog` JSON loggers with trace/span correlation.
 - `metric`: independent Prometheus registries and safe custom metric helpers.
-- `crypto`: SHA-256, AES-256-GCM, Ed25519 `Signer`/`Verifier`, and RFC 9180 `crypto/hpke` `Envelope` (`Sealer`/`Opener`) primitives designed for local keys and future KMS backends.
+- `crypto`: existing shared import path, kept for current consumers during migration.
+- `crypto/symmetric`, `crypto/asymmetric`, `crypto/kdf`, and `crypto/password`: independently versioned [cryptography modules](docs/crypto-modules.md).
 - `eventing`: config-driven CloudEvents v1.0 HTTP publisher (`[eventing] endpoint / source / timeout`), event delivery request signing/verification middlewares (`X-Event-*`), and event-context-bound `SealPayload`/`OpenPayload` helpers.
 - `errs`: transport-independent error model (`Kind`, `Message`, `Cause`) with HTTP/Gin and gRPC boundary adapters.
 
@@ -41,6 +42,8 @@ make test
 make lint
 make tidy
 ```
+
+These commands cover the root module and all four cryptography modules with workspace overrides disabled.
 
 The API query conventions implemented by `filter`, `pagination`, and `patch` are documented in [`docs/api-query-design.md`](docs/api-query-design.md).
 
