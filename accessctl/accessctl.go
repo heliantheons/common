@@ -1,7 +1,8 @@
-// Package accessctl 提供基于 throttle 的多级访问控制管理器。
+// Package accessctl 提供基于 throttle 的位标志访问控制管理器。
 //
-//   - 频率限流（ProbeRate）：多维度检查并记录请求频率，超限返回 ACRateLimited。
-//   - 风险评估（Probe、Strike、Reset）：基于滑动窗口计数进行三级决策（ACAllowed → ACCaptcha → ACRateLimited）。
+//   - ACAction 采用位掩码（1, 2, 4, 8...），同一评估可聚合多个并列命中的动作。
+//   - 频率限流（ProbeRate）：多维度检查并记录请求频率，超限聚合 ACRateLimited。
+//   - 窗口规则评估（Probe、Strike、Reset）：基于滑动窗口计数按规则聚合 ACAction。
 package accessctl
 
 import (
@@ -13,42 +14,71 @@ import (
 	"github.com/heliantheons/common/throttle"
 )
 
-// ACAction 访问控制决策级别。
-type ACAction int
+// ACAction 访问控制决策位标志（支持按位 | 聚合多个并发命中的控制动作）。
+type ACAction uint32
+
+// ACAllowed 表示放行（无任何控制动作位）。
+const ACAllowed ACAction = 0
 
 const (
-	ACAllowed     ACAction = iota // 放行
-	ACCaptcha                     // 达到警戒阈值，要求完成人机验证
-	ACRateLimited                 // 达到硬限流/锁定阈值或频率超限，直接拒绝
+	ACCaptcha     ACAction = 1 << iota // 1: 要求完成人机验证
+	ACRateLimited                      // 2: 触发限流/锁定（429 + RetryAfter）
 )
 
-// Disabled 表示对应阈值未启用（0 表示始终触发，大于 0 表示达到该次数后触发）。
-const Disabled = -1
+// Has 报告当前聚合动作是否包含 flag 中的全部位（flag 为 0 时返回 false）。
+func (a ACAction) Has(flag ACAction) bool {
+	return flag != 0 && a&flag == flag
+}
 
-// Decision 一次访问控制评估的结果（仅在 err == nil 时有效）。
+// Any 报告当前聚合动作是否命中 flags 中的任意一位。
+func (a ACAction) Any(flags ACAction) bool {
+	return a&flags != 0
+}
+
+// With 按位追加控制动作。
+func (a ACAction) With(flags ACAction) ACAction {
+	return a | flags
+}
+
+// Decision 一次访问控制评估的聚合结果（仅在 err == nil 时有效）。
 type Decision struct {
-	Action     ACAction
-	RetryAfter int // Action == ACRateLimited 时的精确剩余等待秒数
+	Action     ACAction // 聚合命中的所有控制动作位（0 表示放行）
+	RetryAfter int      // Action 包含 ACRateLimited 时的精确剩余等待秒数
+}
+
+// Has 报告决策动作是否包含指定位标志。
+func (d Decision) Has(flag ACAction) bool {
+	return d.Action.Has(flag)
+}
+
+// Merge 按位合并两次评估决策，并保留较大的 RetryAfter。
+func (d Decision) Merge(other Decision) Decision {
+	return Decision{
+		Action:     d.Action | other.Action,
+		RetryAfter: max(d.RetryAfter, other.RetryAfter),
+	}
+}
+
+// Rule 描述单条窗口计数触发规则：计数达到 Threshold 时按位聚合 Action。
+// Threshold == 0 表示始终命中。
+type Rule struct {
+	Threshold int
+	Action    ACAction
 }
 
 // Policy 访问控制策略。
 //   - ProbeRate 使用 Key + Limits；
-//   - Probe / Strike 使用 Key + Window + Captcha / Throttle（经 NewPolicy 默认置为 Disabled）。
+//   - Probe / Strike 使用 Key + Window + Rules（可配置多条阈值规则并按位聚合）。
 type Policy struct {
-	Key      string         // 维度 key
-	Limits   map[string]int // 频率限流：窗口 → 上限，如 {"1m": 10, "1h": 60}
-	Window   time.Duration  // 失败计数统计窗口
-	Captcha  int            // 触发 ACCaptcha 的次数阈值（0=始终触发，Disabled=不启用）
-	Throttle int            // 触发 ACRateLimited 的次数阈值（0=始终触发，Disabled=不启用）
+	Key    string         // 维度 key
+	Limits map[string]int // 频率限流：窗口 → 上限，如 {"1m": 10, "1h": 60}
+	Window time.Duration  // 计数统计窗口
+	Rules  []Rule         // 达到阈值时按位聚合的动作规则列表
 }
 
-// NewPolicy 创建 Policy 并设置维度 key，默认不启用 Captcha 与 Throttle 阈值。
+// NewPolicy 创建 Policy 并设置维度 key。
 func NewPolicy(key string) *Policy {
-	return &Policy{
-		Key:      key,
-		Captcha:  Disabled,
-		Throttle: Disabled,
-	}
+	return &Policy{Key: key}
 }
 
 // RateLimits 设置频率限流窗口（用于 ProbeRate）。
@@ -57,21 +87,15 @@ func (p *Policy) RateLimits(limits map[string]int) *Policy {
 	return p
 }
 
-// FailWindow 设置失败计数统计窗口（用于 Probe / Strike）。
+// FailWindow 设置计数统计窗口（用于 Probe / Strike）。
 func (p *Policy) FailWindow(window time.Duration) *Policy {
 	p.Window = window
 	return p
 }
 
-// CaptchaAt 设置触发 ACCaptcha 的失败次数阈值（0=始终触发，Disabled=不启用）。
-func (p *Policy) CaptchaAt(threshold int) *Policy {
-	p.Captcha = threshold
-	return p
-}
-
-// ThrottleAt 设置触发 ACRateLimited 的失败次数阈值（0=始终触发，Disabled=不启用）。
-func (p *Policy) ThrottleAt(threshold int) *Policy {
-	p.Throttle = threshold
+// On 追加一条触发规则：窗口内计数达到 threshold 时按位聚合 action（threshold=0 表示始终命中）。
+func (p *Policy) On(threshold int, action ACAction) *Policy {
+	p.Rules = append(p.Rules, Rule{Threshold: threshold, Action: action})
 	return p
 }
 
@@ -120,39 +144,35 @@ func (m *Manager) ProbeRate(ctx context.Context, policies ...*Policy) (Decision,
 	return Decision{Action: ACAllowed}, nil
 }
 
-// Probe 只读评估当前失败计数对应的风控级别（不增加计数）。
-// 决策优先级：ACRateLimited > ACCaptcha > ACAllowed。
+// Probe 只读评估当前窗口计数命中的所有控制动作（不增加计数）。
 func (m *Manager) Probe(ctx context.Context, policy *Policy) (Decision, error) {
-	if err := validateFailurePolicy(policy); err != nil {
+	if err := validateRulePolicy(policy); err != nil {
 		return Decision{}, err
 	}
-	if policy.Throttle == 0 {
-		return Decision{Action: ACRateLimited, RetryAfter: max(1, int(policy.Window.Seconds()))}, nil
+	if !hasPositiveThreshold(policy.Rules) {
+		return evaluateRules(policy, &throttle.WindowState{}), nil
 	}
-	if policy.Throttle == Disabled && policy.Captcha == 0 {
-		return Decision{Action: ACCaptcha}, nil
-	}
-	state, err := m.throttler.Inspect(ctx, policy.Key, policy.Window, policy.Throttle)
+	state, err := m.throttler.Inspect(ctx, policy.Key, policy.Window, rateLimitThreshold(policy.Rules))
 	if err != nil {
-		return Decision{}, fmt.Errorf("probe failure state: %w", err)
+		return Decision{}, fmt.Errorf("probe access control state: %w", err)
 	}
-	return decideFailure(policy, state), nil
+	return evaluateRules(policy, state), nil
 }
 
-// Strike 记录一次验证失败并评估最新风控级别。
-// 决策优先级：ACRateLimited > ACCaptcha > ACAllowed；返回错误时调用方不得使用 Decision。
+// Strike 记录一次事件（如验证失败）并评估命中的所有控制动作。
+// 返回错误时调用方不得使用 Decision。
 func (m *Manager) Strike(ctx context.Context, policy *Policy) (Decision, error) {
-	if err := validateFailurePolicy(policy); err != nil {
+	if err := validateRulePolicy(policy); err != nil {
 		return Decision{}, err
 	}
-	if policy.Throttle == 0 {
-		return Decision{Action: ACRateLimited, RetryAfter: max(1, int(policy.Window.Seconds()))}, nil
+	if !hasPositiveThreshold(policy.Rules) {
+		return evaluateRules(policy, &throttle.WindowState{}), nil
 	}
-	state, err := m.throttler.RecordWindow(ctx, policy.Key, policy.Window, policy.Throttle)
+	state, err := m.throttler.RecordWindow(ctx, policy.Key, policy.Window, rateLimitThreshold(policy.Rules))
 	if err != nil {
-		return Decision{}, fmt.Errorf("record failure: %w", err)
+		return Decision{}, fmt.Errorf("record access control strike: %w", err)
 	}
-	return decideFailure(policy, state), nil
+	return evaluateRules(policy, state), nil
 }
 
 // Reset 清理指定维度的限流或失败计数（如验证成功后重置）。
@@ -166,29 +186,54 @@ func (m *Manager) Reset(ctx context.Context, key string) error {
 	return nil
 }
 
-func validateFailurePolicy(policy *Policy) error {
-	if policy == nil || policy.Key == "" || policy.Window <= 0 {
-		return errors.New("accessctl: failure policy requires a key and positive window")
+func validateRulePolicy(policy *Policy) error {
+	if policy == nil || policy.Key == "" || policy.Window <= 0 || len(policy.Rules) == 0 {
+		return errors.New("accessctl: policy requires a key, positive window, and at least one rule")
 	}
-	if policy.Captcha < Disabled || policy.Throttle < Disabled {
-		return errors.New("accessctl: thresholds must be Disabled (-1) or non-negative")
-	}
-	if policy.Captcha == Disabled && policy.Throttle == Disabled {
-		return errors.New("accessctl: failure policy requires at least one enabled threshold")
+	for _, r := range policy.Rules {
+		if r.Threshold < 0 || r.Action == ACAllowed {
+			return errors.New("accessctl: rule requires a non-negative threshold and non-zero action")
+		}
 	}
 	return nil
 }
 
-func decideFailure(policy *Policy, state *throttle.WindowState) Decision {
-	if policy.Throttle >= 0 && state.Count >= int64(policy.Throttle) {
+func hasPositiveThreshold(rules []Rule) bool {
+	for _, r := range rules {
+		if r.Threshold > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// rateLimitThreshold 返回规则中触发 ACRateLimited 的最小正阈值（若无则返回 0）。
+func rateLimitThreshold(rules []Rule) int {
+	minLimit := 0
+	for _, r := range rules {
+		if r.Action.Has(ACRateLimited) && r.Threshold > 0 {
+			if minLimit == 0 || r.Threshold < minLimit {
+				minLimit = r.Threshold
+			}
+		}
+	}
+	return minLimit
+}
+
+func evaluateRules(policy *Policy, state *throttle.WindowState) Decision {
+	var action ACAction
+	for _, r := range policy.Rules {
+		if state.Count >= int64(r.Threshold) {
+			action |= r.Action
+		}
+	}
+	decision := Decision{Action: action}
+	if action.Has(ACRateLimited) {
 		retryAfter := state.RetryAfter
 		if retryAfter <= 0 {
 			retryAfter = max(1, int(policy.Window.Seconds()))
 		}
-		return Decision{Action: ACRateLimited, RetryAfter: retryAfter}
+		decision.RetryAfter = retryAfter
 	}
-	if policy.Captcha >= 0 && state.Count >= int64(policy.Captcha) {
-		return Decision{Action: ACCaptcha}
-	}
-	return Decision{Action: ACAllowed}
+	return decision
 }
