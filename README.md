@@ -10,6 +10,7 @@ The platform-facing packages are intentionally small:
 - `crypto/symmetric`, `crypto/asymmetric`, `crypto/kdf`, and `crypto/password`: independently versioned [cryptography modules](docs/crypto-modules.md).
 - `eventing`: config-driven CloudEvents v1.0 HTTP publisher (`[eventing] endpoint / source / timeout`), event delivery request signing/verification middlewares (`X-Event-*`), and event-context-bound `SealPayload`/`OpenPayload` helpers.
 - `errs`: transport-independent error model (`Kind`, `Message`, `Cause`) with HTTP/Gin and gRPC boundary adapters.
+- `accessctl`: [request limits and failure counters](docs/access-control.md). Storage errors stop the operation and must be handled by the caller.
 
 Applications write logs to stdout and expose Prometheus metrics. They do not
 configure an OTLP endpoint; Alloy/Beyla owns collection and trace export.

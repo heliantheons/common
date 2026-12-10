@@ -1,0 +1,10 @@
+# Access control
+
+`accessctl.Manager[A]` coordinates Redis-backed `throttle` operations for rate limiting and generic bitmask-aggregated access control decisions. Read and write errors are always returned to the caller; there is no fail-open fallback.
+
+- **Service-owned bitmask actions**: `Action` constrains any unsigned integer bitmask type (`~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uint`), where `0` means allowed and each bit (`1, 2, 4, 8, ...`) is defined by the consuming service. `NewManager(throttler, rateLimited)` binds the service's rate-limit bit so `common/accessctl` stays completely domain-agnostic.
+- `ProbeRate` checks and records request rates across one or more dimensions (`Policy.RateLimits`). With no policies it makes no Redis call. With multiple policies it peeks all dimensions before writing. Writes are atomic per dimension, not across dimensions: if a later write fails, stop processing even though earlier counters may have advanced.
+- `Probe` inspects the current window without adding an event; `Strike` records an event and aggregates every rule attached via `Policy.On(threshold, action)` (`threshold == 0` always matches). `Reset` clears a counter key after successful verification. Keep failure counters separate from request-rate counters.
+- All evaluation methods return `(Decision[A]{Action, RetryAfter}, error)`. A nil error indicates a confirmed decision; when `Decision.Has(rateLimited)` is true, `RetryAfter >= 1` is computed from the sliding-window release timestamp. A non-nil error is **not** a decision: stop processing and propagate it through the service boundary (HTTP 500). Only confirmed rate-limit decisions should be reported as HTTP 429.
+
+Migration: define a service bitmask type `A` (e.g. `Allowed = 0`, `Captcha = 1`, `RateLimited = 2`), construct `accessctl.NewManager(throttler, RateLimited)`, build policies with `manager.Policy(key)` and `.On(threshold, action)`, and handle `(Decision[A], error)` from `ProbeRate`, `Probe`, and `Strike`. `NewManager` no longer accepts a logger because the caller owns error reporting.
