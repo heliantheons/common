@@ -128,6 +128,34 @@ redis.call('EXPIRE', key, ttl)
 return redis.call('ZCARD', key)
 `
 
+// recordLimitScript 记录一次事件并按阈值判断是否达到上限。
+// 达到阈值时返回第 (count - threshold) 条记录的时间戳（即滑出窗口后使计数低于阈值的精确时间点）。
+//
+// 返回: {allowed(0/1), rejected_window_index(-1=未达阈值, 1=已达阈值), release_score}
+const recordLimitScript = `
+local key = KEYS[1]
+local window_start = tonumber(ARGV[1])
+local now = tonumber(ARGV[2])
+local member = ARGV[3]
+local threshold = tonumber(ARGV[4])
+local ttl = tonumber(ARGV[5])
+
+redis.call('ZREMRANGEBYSCORE', key, '-inf', window_start)
+redis.call('ZADD', key, now, member)
+redis.call('EXPIRE', key, ttl)
+local count = redis.call('ZCARD', key)
+if count >= threshold then
+    local idx = count - threshold
+    local entry = redis.call('ZRANGE', key, idx, idx, 'WITHSCORES')
+    local release_score = now
+    if #entry >= 2 then
+        release_score = tonumber(entry[2])
+    end
+    return {0, 1, release_score}
+end
+return {1, -1, 0}
+`
+
 // Throttler 基于 Redis Sorted Set 的滑动窗口节流器
 type Throttler struct {
 	redis redis.Client
@@ -261,6 +289,39 @@ func (t *Throttler) Record(ctx context.Context, key string, window time.Duration
 		return 0, errs.Internal(fmt.Errorf("throttle record: %w", err))
 	}
 	return parseCount(result, 1)
+}
+
+// RecordLimit 记录一次事件并按阈值判断是否已触达上限。
+// 与 Allow 不同，本方法始终记录本次事件；达到阈值时 Allowed 为 false，RetryAfter 为精确剩余秒数。
+func (t *Throttler) RecordLimit(ctx context.Context, key string, window time.Duration, threshold int) (*Result, error) {
+	if key == "" || window <= 0 || threshold <= 0 {
+		return nil, errors.New("throttle record limit requires a key, positive window, and positive threshold")
+	}
+	now := time.Now()
+	nowMs := now.UnixMilli()
+	windowStartMs := now.Add(-window).UnixMilli()
+	member := fmt.Sprintf("%d:%s", nowMs, helpers.GenerateID(8))
+	ttlSec := int64(window.Seconds()) + 1
+
+	result, err := t.redis.Eval(ctx, recordLimitScript,
+		[]string{key},
+		windowStartMs, nowMs, member, threshold, ttlSec,
+	)
+	if err != nil {
+		return nil, errs.Internal(fmt.Errorf("throttle record limit: %w", err))
+	}
+	return parseRateResult(result, []windowLimit{{window: window, limit: threshold}}, nowMs)
+}
+
+// Reset 删除指定限流 key 的所有记录。
+func (t *Throttler) Reset(ctx context.Context, key string) error {
+	if key == "" {
+		return errors.New("throttle reset requires a non-empty key")
+	}
+	if err := t.redis.Del(ctx, key); err != nil {
+		return errs.Internal(fmt.Errorf("throttle reset: %w", err))
+	}
+	return nil
 }
 
 // ==================== 辅助函数 ====================

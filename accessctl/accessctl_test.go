@@ -21,9 +21,11 @@ type storeReply struct {
 
 type scriptedStore struct {
 	redis.Client
-	t       *testing.T
-	replies []storeReply
-	calls   int
+	t        *testing.T
+	replies  []storeReply
+	calls    int
+	delKeys  []string
+	delError error
 }
 
 func (s *scriptedStore) Eval(context.Context, string, []string, ...any) (any, error) {
@@ -34,6 +36,11 @@ func (s *scriptedStore) Eval(context.Context, string, []string, ...any) (any, er
 	reply := s.replies[s.calls]
 	s.calls++
 	return reply.value, reply.err
+}
+
+func (s *scriptedStore) Del(_ context.Context, keys ...string) error {
+	s.delKeys = append(s.delKeys, keys...)
+	return s.delError
 }
 
 func TestProbeRateStopsOnStoreErrors(t *testing.T) {
@@ -117,5 +124,49 @@ func TestMalformedRedisRepliesAreNotDecisions(t *testing.T) {
 	}
 	if _, _, err := manager.Strike(t.Context(), policy); err == nil {
 		t.Fatal("Strike accepted a malformed Redis reply")
+	}
+}
+
+func TestStrikeComputesRemainingRetryAfterFromWindow(t *testing.T) {
+	t.Parallel()
+	releaseMs := time.Now().Add(-40 * time.Second).UnixMilli()
+	store := &scriptedStore{
+		t: t,
+		replies: []storeReply{
+			{value: []any{int64(1), int64(-1), int64(0)}},
+			{value: []any{int64(0), int64(1), releaseMs}},
+		},
+	}
+	manager := accessctl.NewManager(throttle.NewThrottler(store))
+	policy := accessctl.NewPolicy("failure").FailWindow(time.Minute).ThrottleAt(2)
+
+	if action, wait, err := manager.Strike(t.Context(), policy); err != nil || action != accessctl.ACAllowed || wait != 0 {
+		t.Fatalf("below-threshold Strike = (%v, %d, %v), want (ACAllowed, 0, nil)", action, wait, err)
+	}
+	action, wait, err := manager.Strike(t.Context(), policy)
+	if err != nil || action != accessctl.ACRateLimited || wait < 19 || wait > 21 {
+		t.Fatalf("threshold Strike = (%v, %d, %v), want (ACRateLimited, ~20s, nil)", action, wait, err)
+	}
+}
+
+func TestResetDeletesKeyAndPropagatesStoreErrors(t *testing.T) {
+	t.Parallel()
+	store := &scriptedStore{t: t}
+	manager := accessctl.NewManager(throttle.NewThrottler(store))
+
+	if err := manager.Reset(t.Context(), ""); err == nil {
+		t.Fatal("Reset(empty) error = nil, want validation error")
+	}
+	if err := manager.Reset(t.Context(), "rl:login:abc"); err != nil {
+		t.Fatalf("Reset() error = %v", err)
+	}
+	if len(store.delKeys) != 1 || store.delKeys[0] != "rl:login:abc" {
+		t.Fatalf("Del keys = %v, want [rl:login:abc]", store.delKeys)
+	}
+
+	failing := &scriptedStore{t: t, delError: errStore}
+	failingManager := accessctl.NewManager(throttle.NewThrottler(failing))
+	if err := failingManager.Reset(t.Context(), "rl:login:abc"); !errs.IsKind(err, errs.KindInternal) || !errors.Is(err, errStore) {
+		t.Fatalf("Reset(store error) = %v, want internal error wrapping errStore", err)
 	}
 }

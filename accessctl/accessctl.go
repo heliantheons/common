@@ -1,7 +1,7 @@
 // Package accessctl 提供基于 throttle 的访问控制管理器。
 //
 //   - 频率限流（ProbeRate）：检查并记录请求频率。
-//   - 失败限流（ProbeFailure、Strike）：检查并记录认证失败。
+//   - 失败限流（ProbeFailure、Strike、Reset）：检查、记录与重置认证失败。
 package accessctl
 
 import (
@@ -116,24 +116,34 @@ func (m *Manager) ProbeFailure(ctx context.Context, policy *Policy) (retryAfter 
 	return 0, nil
 }
 
-// Strike 记录一次验证失败；达到阈值时返回 ACRateLimited 和等待秒数。
+// Strike 记录一次验证失败；达到阈值时返回 ACRateLimited 和精确等待秒数。
 // 返回错误时，调用方不得使用 action 或 retryAfter。
 func (m *Manager) Strike(ctx context.Context, policy *Policy) (action ACAction, retryAfter int, err error) {
 	if err := validateFailurePolicy(policy); err != nil {
 		return 0, 0, err
 	}
-	retryAfter = max(1, int(policy.Window.Seconds()))
 	if policy.Threshold == 0 {
-		return ACRateLimited, retryAfter, nil
+		return ACRateLimited, max(1, int(policy.Window.Seconds())), nil
 	}
-	count, err := m.throttler.Record(ctx, policy.Key, policy.Window)
+	result, err := m.throttler.RecordLimit(ctx, policy.Key, policy.Window, policy.Threshold)
 	if err != nil {
 		return 0, 0, fmt.Errorf("record failure: %w", err)
 	}
-	if count >= int64(policy.Threshold) {
-		return ACRateLimited, retryAfter, nil
+	if !result.Allowed {
+		return ACRateLimited, max(1, result.RetryAfter), nil
 	}
 	return ACAllowed, 0, nil
+}
+
+// Reset 清理指定维度的限流或失败计数（如验证成功后重置失败锁定）。
+func (m *Manager) Reset(ctx context.Context, key string) error {
+	if key == "" {
+		return errors.New("accessctl: reset requires a non-empty key")
+	}
+	if err := m.throttler.Reset(ctx, key); err != nil {
+		return fmt.Errorf("reset access control state: %w", err)
+	}
+	return nil
 }
 
 func validateFailurePolicy(policy *Policy) error {
