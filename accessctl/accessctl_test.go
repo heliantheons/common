@@ -68,12 +68,16 @@ func TestProbeRateStopsOnStoreErrors(t *testing.T) {
 			manager := accessctl.NewManager(throttle.NewThrottler(store))
 			account := accessctl.NewPolicy("account").RateLimits(map[string]int{"1m": 4})
 			ip := accessctl.NewPolicy("ip").RateLimits(map[string]int{"1m": 10})
-			wait, err := manager.ProbeRate(t.Context(), account, ip)
-			if (wait > 0) != tt.denied || errs.IsKind(err, errs.KindInternal) != tt.failed || errors.Is(err, errStore) != tt.failed {
-				t.Fatalf("ProbeRate = (%d, %v), want denied=%v, store error=%v", wait, err, tt.denied, tt.failed)
+			decision, err := manager.ProbeRate(t.Context(), account, ip)
+			denied := decision.Action == accessctl.ACRateLimited && decision.RetryAfter > 0
+			if denied != tt.denied || errs.IsKind(err, errs.KindInternal) != tt.failed || errors.Is(err, errStore) != tt.failed {
+				t.Fatalf("ProbeRate = (%+v, %v), want denied=%v, store error=%v", decision, err, tt.denied, tt.failed)
 			}
 			if !tt.failed && err != nil {
 				t.Fatal(err)
+			}
+			if !tt.denied && !tt.failed && decision.Action != accessctl.ACAllowed {
+				t.Fatalf("ProbeRate action = %v, want ACAllowed", decision.Action)
 			}
 			if store.calls != len(tt.replies) {
 				t.Fatalf("Redis calls = %d, want %d", store.calls, len(tt.replies))
@@ -82,28 +86,138 @@ func TestProbeRateStopsOnStoreErrors(t *testing.T) {
 	}
 }
 
-func TestFailureProbeAndStrikePropagateStoreErrors(t *testing.T) {
+func TestProbeAndStrikeThreeTierEscalation(t *testing.T) {
 	t.Parallel()
-	store := &scriptedStore{t: t, replies: []storeReply{{err: errStore}, {err: errStore}}}
-	manager := accessctl.NewManager(throttle.NewThrottler(store))
-	policy := accessctl.NewPolicy("failure").FailWindow(time.Minute).ThrottleAt(2)
-	if wait, err := manager.ProbeFailure(t.Context(), policy); wait != 0 || !errs.IsKind(err, errs.KindInternal) || !errors.Is(err, errStore) {
-		t.Fatalf("ProbeFailure = (%d, %v), want store error", wait, err)
+	releaseMs := time.Now().Add(-40 * time.Second).UnixMilli()
+	policy := accessctl.NewPolicy("ac:login:fail:abc").
+		FailWindow(time.Minute).
+		CaptchaAt(3).
+		ThrottleAt(5)
+
+	t.Run("probe read-only escalation", func(t *testing.T) {
+		t.Parallel()
+		store := &scriptedStore{
+			t: t,
+			replies: []storeReply{
+				{value: []any{int64(2), int64(0)}},
+				{value: []any{int64(3), int64(0)}},
+				{value: []any{int64(5), releaseMs}},
+			},
+		}
+		manager := accessctl.NewManager(throttle.NewThrottler(store))
+
+		if d, err := manager.Probe(t.Context(), policy); err != nil || d.Action != accessctl.ACAllowed || d.RetryAfter != 0 {
+			t.Fatalf("count=2 Probe = (%+v, %v), want ACAllowed", d, err)
+		}
+		if d, err := manager.Probe(t.Context(), policy); err != nil || d.Action != accessctl.ACCaptcha || d.RetryAfter != 0 {
+			t.Fatalf("count=3 Probe = (%+v, %v), want ACCaptcha", d, err)
+		}
+		d, err := manager.Probe(t.Context(), policy)
+		if err != nil || d.Action != accessctl.ACRateLimited || d.RetryAfter < 19 || d.RetryAfter > 21 {
+			t.Fatalf("count=5 Probe = (%+v, %v), want ACRateLimited(~20s)", d, err)
+		}
+	})
+
+	t.Run("strike write escalation", func(t *testing.T) {
+		t.Parallel()
+		store := &scriptedStore{
+			t: t,
+			replies: []storeReply{
+				{value: []any{int64(2), int64(0)}},
+				{value: []any{int64(3), int64(0)}},
+				{value: []any{int64(5), releaseMs}},
+			},
+		}
+		manager := accessctl.NewManager(throttle.NewThrottler(store))
+
+		if d, err := manager.Strike(t.Context(), policy); err != nil || d.Action != accessctl.ACAllowed || d.RetryAfter != 0 {
+			t.Fatalf("count=2 Strike = (%+v, %v), want ACAllowed", d, err)
+		}
+		if d, err := manager.Strike(t.Context(), policy); err != nil || d.Action != accessctl.ACCaptcha || d.RetryAfter != 0 {
+			t.Fatalf("count=3 Strike = (%+v, %v), want ACCaptcha", d, err)
+		}
+		d, err := manager.Strike(t.Context(), policy)
+		if err != nil || d.Action != accessctl.ACRateLimited || d.RetryAfter < 19 || d.RetryAfter > 21 {
+			t.Fatalf("count=5 Strike = (%+v, %v), want ACRateLimited(~20s)", d, err)
+		}
+	})
+}
+
+func TestZeroThresholdsAndPriority(t *testing.T) {
+	t.Parallel()
+
+	t.Run("throttle zero short-circuits without store", func(t *testing.T) {
+		t.Parallel()
+		manager := accessctl.NewManager(throttle.NewThrottler(&scriptedStore{t: t}))
+		policy := accessctl.NewPolicy("failure").FailWindow(time.Minute).CaptchaAt(0).ThrottleAt(0)
+		if d, err := manager.Probe(t.Context(), policy); err != nil || d.Action != accessctl.ACRateLimited || d.RetryAfter != 60 {
+			t.Fatalf("Probe = (%+v, %v), want ACRateLimited(60)", d, err)
+		}
+		if d, err := manager.Strike(t.Context(), policy); err != nil || d.Action != accessctl.ACRateLimited || d.RetryAfter != 60 {
+			t.Fatalf("Strike = (%+v, %v), want ACRateLimited(60)", d, err)
+		}
+	})
+
+	t.Run("captcha zero without throttle short-circuits Probe without store", func(t *testing.T) {
+		t.Parallel()
+		manager := accessctl.NewManager(throttle.NewThrottler(&scriptedStore{t: t}))
+		policy := accessctl.NewPolicy("email").FailWindow(time.Minute).CaptchaAt(0)
+		if d, err := manager.Probe(t.Context(), policy); err != nil || d.Action != accessctl.ACCaptcha {
+			t.Fatalf("Probe = (%+v, %v), want ACCaptcha", d, err)
+		}
+	})
+
+	t.Run("captcha zero with throttle escalates to rate limited", func(t *testing.T) {
+		t.Parallel()
+		store := &scriptedStore{
+			t: t,
+			replies: []storeReply{
+				{value: []any{int64(0), int64(0)}},
+				{value: []any{int64(5), time.Now().Add(-10 * time.Second).UnixMilli()}},
+			},
+		}
+		manager := accessctl.NewManager(throttle.NewThrottler(store))
+		policy := accessctl.NewPolicy("email").FailWindow(time.Minute).CaptchaAt(0).ThrottleAt(5)
+		if d, err := manager.Probe(t.Context(), policy); err != nil || d.Action != accessctl.ACCaptcha {
+			t.Fatalf("count=0 Probe = (%+v, %v), want ACCaptcha", d, err)
+		}
+		if d, err := manager.Probe(t.Context(), policy); err != nil || d.Action != accessctl.ACRateLimited || d.RetryAfter <= 0 {
+			t.Fatalf("count=5 Probe = (%+v, %v), want ACRateLimited", d, err)
+		}
+	})
+}
+
+func TestFailurePolicyValidation(t *testing.T) {
+	t.Parallel()
+	manager := accessctl.NewManager(throttle.NewThrottler(&scriptedStore{t: t}))
+	invalid := []*accessctl.Policy{
+		nil,
+		accessctl.NewPolicy("").FailWindow(time.Minute).ThrottleAt(3),
+		accessctl.NewPolicy("k").ThrottleAt(3),
+		accessctl.NewPolicy("k").FailWindow(time.Minute),
+		accessctl.NewPolicy("k").FailWindow(time.Minute).CaptchaAt(-2),
+		accessctl.NewPolicy("k").FailWindow(time.Minute).ThrottleAt(-2),
 	}
-	if _, wait, err := manager.Strike(t.Context(), policy); wait != 0 || !errs.IsKind(err, errs.KindInternal) || !errors.Is(err, errStore) {
-		t.Fatalf("Strike = (action, %d, %v), want store error", wait, err)
+	for _, p := range invalid {
+		if _, err := manager.Probe(t.Context(), p); err == nil {
+			t.Fatalf("Probe(%+v) error = nil, want validation error", p)
+		}
+		if _, err := manager.Strike(t.Context(), p); err == nil {
+			t.Fatalf("Strike(%+v) error = nil, want validation error", p)
+		}
 	}
 }
 
-func TestFailureThresholdDoesNotRequireStoreWhenSetToZero(t *testing.T) {
+func TestProbeAndStrikePropagateStoreErrors(t *testing.T) {
 	t.Parallel()
-	manager := accessctl.NewManager(throttle.NewThrottler(&scriptedStore{t: t}))
-	policy := accessctl.NewPolicy("failure").FailWindow(time.Minute).ThrottleAt(0)
-	if wait, err := manager.ProbeFailure(t.Context(), policy); wait != 60 || err != nil {
-		t.Fatalf("ProbeFailure = (%d, %v), want (60, nil)", wait, err)
+	store := &scriptedStore{t: t, replies: []storeReply{{err: errStore}, {err: errStore}}}
+	manager := accessctl.NewManager(throttle.NewThrottler(store))
+	policy := accessctl.NewPolicy("failure").FailWindow(time.Minute).CaptchaAt(2).ThrottleAt(5)
+	if d, err := manager.Probe(t.Context(), policy); d.Action != accessctl.ACAllowed || !errs.IsKind(err, errs.KindInternal) || !errors.Is(err, errStore) {
+		t.Fatalf("Probe = (%+v, %v), want store error", d, err)
 	}
-	if action, wait, err := manager.Strike(t.Context(), policy); action != accessctl.ACRateLimited || wait != 60 || err != nil {
-		t.Fatalf("Strike = (%v, %d, %v), want (ACRateLimited, 60, nil)", action, wait, err)
+	if d, err := manager.Strike(t.Context(), policy); d.Action != accessctl.ACAllowed || !errs.IsKind(err, errs.KindInternal) || !errors.Is(err, errStore) {
+		t.Fatalf("Strike = (%+v, %v), want store error", d, err)
 	}
 }
 
@@ -111,7 +225,7 @@ func TestMalformedRedisRepliesAreNotDecisions(t *testing.T) {
 	t.Parallel()
 	store := &scriptedStore{t: t, replies: []storeReply{
 		{value: []any{int64(1), "bad index", nil}},
-		{value: []any{int64(0), int64(-1), int64(0)}},
+		{value: []any{int64(0)}},
 		{value: "non-numeric count"},
 	}}
 	manager := accessctl.NewManager(throttle.NewThrottler(store))
@@ -119,33 +233,11 @@ func TestMalformedRedisRepliesAreNotDecisions(t *testing.T) {
 	if _, err := manager.ProbeRate(t.Context(), policy); err == nil {
 		t.Fatal("ProbeRate accepted a malformed Redis reply")
 	}
-	if _, err := manager.ProbeFailure(t.Context(), policy); err == nil {
-		t.Fatal("ProbeFailure accepted a malformed Redis reply")
+	if _, err := manager.Probe(t.Context(), policy); err == nil {
+		t.Fatal("Probe accepted a malformed Redis reply")
 	}
-	if _, _, err := manager.Strike(t.Context(), policy); err == nil {
+	if _, err := manager.Strike(t.Context(), policy); err == nil {
 		t.Fatal("Strike accepted a malformed Redis reply")
-	}
-}
-
-func TestStrikeComputesRemainingRetryAfterFromWindow(t *testing.T) {
-	t.Parallel()
-	releaseMs := time.Now().Add(-40 * time.Second).UnixMilli()
-	store := &scriptedStore{
-		t: t,
-		replies: []storeReply{
-			{value: []any{int64(1), int64(-1), int64(0)}},
-			{value: []any{int64(0), int64(1), releaseMs}},
-		},
-	}
-	manager := accessctl.NewManager(throttle.NewThrottler(store))
-	policy := accessctl.NewPolicy("failure").FailWindow(time.Minute).ThrottleAt(2)
-
-	if action, wait, err := manager.Strike(t.Context(), policy); err != nil || action != accessctl.ACAllowed || wait != 0 {
-		t.Fatalf("below-threshold Strike = (%v, %d, %v), want (ACAllowed, 0, nil)", action, wait, err)
-	}
-	action, wait, err := manager.Strike(t.Context(), policy)
-	if err != nil || action != accessctl.ACRateLimited || wait < 19 || wait > 21 {
-		t.Fatalf("threshold Strike = (%v, %d, %v), want (ACRateLimited, ~20s, nil)", action, wait, err)
 	}
 }
 
@@ -157,16 +249,16 @@ func TestResetDeletesKeyAndPropagatesStoreErrors(t *testing.T) {
 	if err := manager.Reset(t.Context(), ""); err == nil {
 		t.Fatal("Reset(empty) error = nil, want validation error")
 	}
-	if err := manager.Reset(t.Context(), "rl:login:abc"); err != nil {
+	if err := manager.Reset(t.Context(), "ac:login:fail:abc"); err != nil {
 		t.Fatalf("Reset() error = %v", err)
 	}
-	if len(store.delKeys) != 1 || store.delKeys[0] != "rl:login:abc" {
-		t.Fatalf("Del keys = %v, want [rl:login:abc]", store.delKeys)
+	if len(store.delKeys) != 1 || store.delKeys[0] != "ac:login:fail:abc" {
+		t.Fatalf("Del keys = %v, want [ac:login:fail:abc]", store.delKeys)
 	}
 
 	failing := &scriptedStore{t: t, delError: errStore}
 	failingManager := accessctl.NewManager(throttle.NewThrottler(failing))
-	if err := failingManager.Reset(t.Context(), "rl:login:abc"); !errs.IsKind(err, errs.KindInternal) || !errors.Is(err, errStore) {
+	if err := failingManager.Reset(t.Context(), "ac:login:fail:abc"); !errs.IsKind(err, errs.KindInternal) || !errors.Is(err, errStore) {
 		t.Fatalf("Reset(store error) = %v, want internal error wrapping errStore", err)
 	}
 }

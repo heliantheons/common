@@ -128,32 +128,64 @@ redis.call('EXPIRE', key, ttl)
 return redis.call('ZCARD', key)
 `
 
-// recordLimitScript 记录一次事件并按阈值判断是否达到上限。
-// 达到阈值时返回第 (count - threshold) 条记录的时间戳（即滑出窗口后使计数低于阈值的精确时间点）。
+// inspectWindowScript 只读清理过期记录，统计当前窗口计数；若达到阈值，返回使计数回落至阈值以下的最早释放时间戳。
 //
-// 返回: {allowed(0/1), rejected_window_index(-1=未达阈值, 1=已达阈值), release_score}
-const recordLimitScript = `
+// KEYS[1] = 限流 key
+// ARGV[1] = window_start（毫秒）
+// ARGV[2] = limit（<= 0 表示不检查释放时间）
+//
+// 返回: {count, release_score}
+const inspectWindowScript = `
+local key = KEYS[1]
+local window_start = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
+
+redis.call('ZREMRANGEBYSCORE', key, '-inf', window_start)
+local count = redis.call('ZCARD', key)
+local release_score = 0
+if limit > 0 and count >= limit then
+    local idx = count - limit
+    local entry = redis.call('ZRANGE', key, idx, idx, 'WITHSCORES')
+    if #entry >= 2 then
+        release_score = tonumber(entry[2])
+    end
+end
+return {count, release_score}
+`
+
+// recordWindowScript 原子清理过期记录、写入本次事件并返回当前窗口计数与释放时间戳。
+//
+// KEYS[1] = 限流 key
+// ARGV[1] = window_start（毫秒）
+// ARGV[2] = now（毫秒）
+// ARGV[3] = member（唯一标识）
+// ARGV[4] = limit（<= 0 表示不检查释放时间）
+// ARGV[5] = TTL（秒）
+//
+// 返回: {count, release_score}
+const recordWindowScript = `
 local key = KEYS[1]
 local window_start = tonumber(ARGV[1])
 local now = tonumber(ARGV[2])
 local member = ARGV[3]
-local threshold = tonumber(ARGV[4])
+local limit = tonumber(ARGV[4])
 local ttl = tonumber(ARGV[5])
 
 redis.call('ZREMRANGEBYSCORE', key, '-inf', window_start)
 redis.call('ZADD', key, now, member)
 redis.call('EXPIRE', key, ttl)
 local count = redis.call('ZCARD', key)
-if count >= threshold then
-    local idx = count - threshold
+local release_score = 0
+if limit > 0 and count >= limit then
+    local idx = count - limit
     local entry = redis.call('ZRANGE', key, idx, idx, 'WITHSCORES')
-    local release_score = now
     if #entry >= 2 then
         release_score = tonumber(entry[2])
+    else
+        release_score = now
     end
-    return {0, 1, release_score}
 end
-return {1, -1, 0}
+return {count, release_score}
 `
 
 // Throttler 基于 Redis Sorted Set 的滑动窗口节流器
@@ -173,6 +205,12 @@ func NewThrottler(redis redis.Client) *Throttler {
 type Result struct {
 	Allowed    bool
 	RetryAfter int // 被限流时，距离可重试的秒数
+}
+
+// WindowState 单窗口计数与解锁剩余时间状态。
+type WindowState struct {
+	Count      int64 // 当前窗口内记录数
+	RetryAfter int   // 当 limit > 0 且 Count >= limit 时，距回落至 limit 以下的精确剩余秒数
 }
 
 // windowLimit 内部结构：解析后的窗口配置
@@ -291,11 +329,29 @@ func (t *Throttler) Record(ctx context.Context, key string, window time.Duration
 	return parseCount(result, 1)
 }
 
-// RecordLimit 记录一次事件并按阈值判断是否已触达上限。
-// 与 Allow 不同，本方法始终记录本次事件；达到阈值时 Allowed 为 false，RetryAfter 为精确剩余秒数。
-func (t *Throttler) RecordLimit(ctx context.Context, key string, window time.Duration, threshold int) (*Result, error) {
-	if key == "" || window <= 0 || threshold <= 0 {
-		return nil, errors.New("throttle record limit requires a key, positive window, and positive threshold")
+// Inspect 只读统计指定窗口内的事件总数；若 limit > 0 且达到上限，同时计算精确剩余等待秒数。
+func (t *Throttler) Inspect(ctx context.Context, key string, window time.Duration, limit int) (*WindowState, error) {
+	if key == "" || window <= 0 {
+		return nil, errors.New("throttle inspect requires a key and positive window")
+	}
+	now := time.Now()
+	nowMs := now.UnixMilli()
+	windowStartMs := now.Add(-window).UnixMilli()
+
+	result, err := t.redis.Eval(ctx, inspectWindowScript,
+		[]string{key},
+		windowStartMs, limit,
+	)
+	if err != nil {
+		return nil, errs.Internal(fmt.Errorf("throttle inspect: %w", err))
+	}
+	return parseWindowState(result, window, limit, nowMs, 0)
+}
+
+// RecordWindow 记录一次事件并返回当前窗口计数；若 limit > 0 且达到上限，同时计算精确剩余等待秒数。
+func (t *Throttler) RecordWindow(ctx context.Context, key string, window time.Duration, limit int) (*WindowState, error) {
+	if key == "" || window <= 0 {
+		return nil, errors.New("throttle record window requires a key and positive window")
 	}
 	now := time.Now()
 	nowMs := now.UnixMilli()
@@ -303,14 +359,14 @@ func (t *Throttler) RecordLimit(ctx context.Context, key string, window time.Dur
 	member := fmt.Sprintf("%d:%s", nowMs, helpers.GenerateID(8))
 	ttlSec := int64(window.Seconds()) + 1
 
-	result, err := t.redis.Eval(ctx, recordLimitScript,
+	result, err := t.redis.Eval(ctx, recordWindowScript,
 		[]string{key},
-		windowStartMs, nowMs, member, threshold, ttlSec,
+		windowStartMs, nowMs, member, limit, ttlSec,
 	)
 	if err != nil {
-		return nil, errs.Internal(fmt.Errorf("throttle record limit: %w", err))
+		return nil, errs.Internal(fmt.Errorf("throttle record window: %w", err))
 	}
-	return parseRateResult(result, []windowLimit{{window: window, limit: threshold}}, nowMs)
+	return parseWindowState(result, window, limit, nowMs, 1)
 }
 
 // Reset 删除指定限流 key 的所有记录。
@@ -389,4 +445,24 @@ func parseCount(raw any, minCount int64) (int64, error) {
 		return 0, fmt.Errorf("invalid throttle count reply: %T", raw)
 	}
 	return count, nil
+}
+
+func parseWindowState(raw any, window time.Duration, limit int, nowMs, minCount int64) (*WindowState, error) {
+	values, ok := raw.([]any)
+	if !ok || len(values) != 2 {
+		return nil, fmt.Errorf("unexpected throttle window reply shape: %T", raw)
+	}
+	count, okCount := values[0].(int64)
+	releaseMs, okRelease := values[1].(int64)
+	if !okCount || !okRelease || count < minCount || releaseMs < 0 {
+		return nil, fmt.Errorf("invalid throttle window reply: %v", values)
+	}
+	state := &WindowState{Count: count}
+	if limit > 0 && count >= int64(limit) {
+		if releaseMs == 0 {
+			releaseMs = nowMs
+		}
+		state.RetryAfter = int(max(1, (window.Milliseconds()-(nowMs-releaseMs)+999)/1000))
+	}
+	return state, nil
 }
