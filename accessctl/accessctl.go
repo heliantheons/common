@@ -21,8 +21,8 @@ type ACAction uint32
 const ACAllowed ACAction = 0
 
 const (
-	ACCaptcha     ACAction = 1 << iota // 1: 要求完成人机验证
-	ACRateLimited                      // 2: 触发限流/锁定（429 + RetryAfter）
+	ACRateLimited ACAction = 1 << iota // 1: 触发通用限流/锁定（伴随精确 RetryAfter）
+	ACCustom                           // 2: 业务自定义动作起始位（业务方按 ACCustom<<0, ACCustom<<1... 扩展）
 )
 
 // Has 报告当前聚合动作是否包含 flag 中的全部位（flag 为 0 时返回 false）。

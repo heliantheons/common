@@ -12,6 +12,11 @@ import (
 	"github.com/heliantheons/common/throttle"
 )
 
+const (
+	actionChallenge accessctl.ACAction = accessctl.ACCustom << 0 // 2: 示例业务自定义动作
+	actionAudit     accessctl.ACAction = accessctl.ACCustom << 1 // 4: 示例业务自定义动作
+)
+
 var errStore = errors.New("redis unavailable")
 
 type storeReply struct {
@@ -46,23 +51,23 @@ func (s *scriptedStore) Del(_ context.Context, keys ...string) error {
 func TestACActionBitmaskAndDecisionMerge(t *testing.T) {
 	t.Parallel()
 
-	if accessctl.ACAllowed != 0 || accessctl.ACCaptcha != 1 || accessctl.ACRateLimited != 2 {
-		t.Fatalf("bit values = (%d, %d, %d), want (0, 1, 2)", accessctl.ACAllowed, accessctl.ACCaptcha, accessctl.ACRateLimited)
+	if accessctl.ACAllowed != 0 || accessctl.ACRateLimited != 1 || accessctl.ACCustom != 2 || actionChallenge != 2 || actionAudit != 4 {
+		t.Fatalf("bit values = (%d, %d, %d, %d, %d), want (0, 1, 2, 2, 4)",
+			accessctl.ACAllowed, accessctl.ACRateLimited, accessctl.ACCustom, actionChallenge, actionAudit)
 	}
-	const customAudit accessctl.ACAction = 4
-	combined := accessctl.ACAllowed.With(accessctl.ACCaptcha).With(customAudit)
-	if !combined.Has(accessctl.ACCaptcha) || !combined.Has(customAudit) || combined.Has(accessctl.ACRateLimited) || combined.Has(accessctl.ACAllowed) {
+	combined := accessctl.ACAllowed.With(actionChallenge).With(actionAudit)
+	if !combined.Has(actionChallenge) || !combined.Has(actionAudit) || combined.Has(accessctl.ACRateLimited) || combined.Has(accessctl.ACAllowed) {
 		t.Fatalf("combined.Has unexpected: %b", combined)
 	}
-	if !combined.Any(accessctl.ACRateLimited|customAudit) || combined.Any(accessctl.ACRateLimited) {
+	if !combined.Any(accessctl.ACRateLimited|actionAudit) || combined.Any(accessctl.ACRateLimited) {
 		t.Fatalf("combined.Any unexpected: %b", combined)
 	}
 
-	merged := (accessctl.Decision{Action: accessctl.ACCaptcha}).Merge(accessctl.Decision{
+	merged := (accessctl.Decision{Action: actionChallenge}).Merge(accessctl.Decision{
 		Action:     accessctl.ACRateLimited,
 		RetryAfter: 45,
 	})
-	if merged.Action != accessctl.ACCaptcha|accessctl.ACRateLimited || !merged.Has(accessctl.ACCaptcha) || !merged.Has(accessctl.ACRateLimited) || merged.RetryAfter != 45 {
+	if merged.Action != actionChallenge|accessctl.ACRateLimited || !merged.Has(actionChallenge) || !merged.Has(accessctl.ACRateLimited) || merged.RetryAfter != 45 {
 		t.Fatalf("merged = %+v", merged)
 	}
 }
@@ -112,12 +117,11 @@ func TestProbeRateStopsOnStoreErrors(t *testing.T) {
 
 func TestProbeAndStrikeAggregateBitmaskActions(t *testing.T) {
 	t.Parallel()
-	const customAudit accessctl.ACAction = 4
 	releaseMs := time.Now().Add(-40 * time.Second).UnixMilli()
 	policy := accessctl.NewPolicy("ac:login:fail:abc").
 		FailWindow(time.Minute).
-		On(3, accessctl.ACCaptcha).
-		On(4, customAudit).
+		On(3, actionChallenge).
+		On(4, actionAudit).
 		On(5, accessctl.ACRateLimited)
 
 	t.Run("probe read-only bitmask aggregation", func(t *testing.T) {
@@ -136,14 +140,14 @@ func TestProbeAndStrikeAggregateBitmaskActions(t *testing.T) {
 		if d, err := manager.Probe(t.Context(), policy); err != nil || d.Action != accessctl.ACAllowed || d.RetryAfter != 0 {
 			t.Fatalf("count=2 Probe = (%+v, %v), want ACAllowed", d, err)
 		}
-		if d, err := manager.Probe(t.Context(), policy); err != nil || d.Action != accessctl.ACCaptcha || d.RetryAfter != 0 {
-			t.Fatalf("count=3 Probe = (%+v, %v), want ACCaptcha", d, err)
+		if d, err := manager.Probe(t.Context(), policy); err != nil || d.Action != actionChallenge || d.RetryAfter != 0 {
+			t.Fatalf("count=3 Probe = (%+v, %v), want actionChallenge", d, err)
 		}
-		if d, err := manager.Probe(t.Context(), policy); err != nil || d.Action != accessctl.ACCaptcha|customAudit || d.RetryAfter != 0 {
-			t.Fatalf("count=4 Probe = (%+v, %v), want ACCaptcha|customAudit", d, err)
+		if d, err := manager.Probe(t.Context(), policy); err != nil || d.Action != actionChallenge|actionAudit || d.RetryAfter != 0 {
+			t.Fatalf("count=4 Probe = (%+v, %v), want actionChallenge|actionAudit", d, err)
 		}
 		d, err := manager.Probe(t.Context(), policy)
-		want := accessctl.ACCaptcha | customAudit | accessctl.ACRateLimited
+		want := actionChallenge | actionAudit | accessctl.ACRateLimited
 		if err != nil || d.Action != want || d.RetryAfter < 19 || d.RetryAfter > 21 {
 			t.Fatalf("count=5 Probe = (%+v, %v), want action=%b retryAfter=~20s", d, err, want)
 		}
@@ -164,11 +168,11 @@ func TestProbeAndStrikeAggregateBitmaskActions(t *testing.T) {
 		if d, err := manager.Strike(t.Context(), policy); err != nil || d.Action != accessctl.ACAllowed || d.RetryAfter != 0 {
 			t.Fatalf("count=2 Strike = (%+v, %v), want ACAllowed", d, err)
 		}
-		if d, err := manager.Strike(t.Context(), policy); err != nil || d.Action != accessctl.ACCaptcha || d.RetryAfter != 0 {
-			t.Fatalf("count=3 Strike = (%+v, %v), want ACCaptcha", d, err)
+		if d, err := manager.Strike(t.Context(), policy); err != nil || d.Action != actionChallenge || d.RetryAfter != 0 {
+			t.Fatalf("count=3 Strike = (%+v, %v), want actionChallenge", d, err)
 		}
 		d, err := manager.Strike(t.Context(), policy)
-		want := accessctl.ACCaptcha | customAudit | accessctl.ACRateLimited
+		want := actionChallenge | actionAudit | accessctl.ACRateLimited
 		if err != nil || d.Action != want || d.RetryAfter < 19 || d.RetryAfter > 21 {
 			t.Fatalf("count=5 Strike = (%+v, %v), want action=%b retryAfter=~20s", d, err, want)
 		}
@@ -182,9 +186,9 @@ func TestZeroThresholdRules(t *testing.T) {
 		t.Parallel()
 		manager := accessctl.NewManager(throttle.NewThrottler(&scriptedStore{t: t}))
 		policy := accessctl.NewPolicy("failure").FailWindow(time.Minute).
-			On(0, accessctl.ACCaptcha).
+			On(0, actionChallenge).
 			On(0, accessctl.ACRateLimited)
-		want := accessctl.ACCaptcha | accessctl.ACRateLimited
+		want := actionChallenge | accessctl.ACRateLimited
 		if d, err := manager.Probe(t.Context(), policy); err != nil || d.Action != want || d.RetryAfter != 60 {
 			t.Fatalf("Probe = (%+v, %v), want action=%b retryAfter=60", d, err, want)
 		}
@@ -193,7 +197,7 @@ func TestZeroThresholdRules(t *testing.T) {
 		}
 	})
 
-	t.Run("zero captcha combined with positive lock aggregates both at lock", func(t *testing.T) {
+	t.Run("zero custom action combined with positive lock aggregates both at lock", func(t *testing.T) {
 		t.Parallel()
 		store := &scriptedStore{
 			t: t,
@@ -204,13 +208,13 @@ func TestZeroThresholdRules(t *testing.T) {
 		}
 		manager := accessctl.NewManager(throttle.NewThrottler(store))
 		policy := accessctl.NewPolicy("email").FailWindow(time.Minute).
-			On(0, accessctl.ACCaptcha).
+			On(0, actionChallenge).
 			On(5, accessctl.ACRateLimited)
-		if d, err := manager.Probe(t.Context(), policy); err != nil || d.Action != accessctl.ACCaptcha {
-			t.Fatalf("count=0 Probe = (%+v, %v), want ACCaptcha", d, err)
+		if d, err := manager.Probe(t.Context(), policy); err != nil || d.Action != actionChallenge {
+			t.Fatalf("count=0 Probe = (%+v, %v), want actionChallenge", d, err)
 		}
-		if d, err := manager.Probe(t.Context(), policy); err != nil || d.Action != accessctl.ACCaptcha|accessctl.ACRateLimited || d.RetryAfter <= 0 {
-			t.Fatalf("count=5 Probe = (%+v, %v), want ACCaptcha|ACRateLimited", d, err)
+		if d, err := manager.Probe(t.Context(), policy); err != nil || d.Action != actionChallenge|accessctl.ACRateLimited || d.RetryAfter <= 0 {
+			t.Fatalf("count=5 Probe = (%+v, %v), want actionChallenge|ACRateLimited", d, err)
 		}
 	})
 }
@@ -223,7 +227,7 @@ func TestRulePolicyValidation(t *testing.T) {
 		accessctl.NewPolicy("").FailWindow(time.Minute).On(3, accessctl.ACRateLimited),
 		accessctl.NewPolicy("k").On(3, accessctl.ACRateLimited),
 		accessctl.NewPolicy("k").FailWindow(time.Minute),
-		accessctl.NewPolicy("k").FailWindow(time.Minute).On(-1, accessctl.ACCaptcha),
+		accessctl.NewPolicy("k").FailWindow(time.Minute).On(-1, actionChallenge),
 		accessctl.NewPolicy("k").FailWindow(time.Minute).On(3, accessctl.ACAllowed),
 	}
 	for _, p := range invalid {
@@ -241,7 +245,7 @@ func TestProbeAndStrikePropagateStoreErrors(t *testing.T) {
 	store := &scriptedStore{t: t, replies: []storeReply{{err: errStore}, {err: errStore}}}
 	manager := accessctl.NewManager(throttle.NewThrottler(store))
 	policy := accessctl.NewPolicy("failure").FailWindow(time.Minute).
-		On(2, accessctl.ACCaptcha).
+		On(2, actionChallenge).
 		On(5, accessctl.ACRateLimited)
 	if d, err := manager.Probe(t.Context(), policy); d.Action != accessctl.ACAllowed || !errs.IsKind(err, errs.KindInternal) || !errors.Is(err, errStore) {
 		t.Fatalf("Probe = (%+v, %v), want store error", d, err)
