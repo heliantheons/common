@@ -1,4 +1,4 @@
-MODULES := . crypto/symmetric crypto/asymmetric crypto/kdf crypto/password
+MODULES := . crypto/symmetric crypto/asymmetric crypto/kdf crypto/password nacos
 GOLANGCI_LINT ?= golangci-lint
 
 export GOWORK := off
