@@ -1,10 +1,13 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -25,8 +28,10 @@ const (
 // Cfg 配置实例包装器
 type Cfg struct {
 	*viper.Viper
-	name     string
-	snapshot map[string]any
+	mu        sync.RWMutex
+	name      string
+	snapshot  map[string]any
+	listeners []func([]Change)
 }
 
 // 配置单例
@@ -209,17 +214,22 @@ func newCfg(name string, extraPaths ...string) *Cfg {
 	// 启用热更新
 	v.WatchConfig()
 	v.OnConfigChange(func(e fsnotify.Event) {
+		cfg.mu.Lock()
 		newSettings := v.AllSettings()
 		changes := detectChanges("", cfg.snapshot, newSettings)
+		cfg.snapshot = newSettings
+		listeners := slices.Clone(cfg.listeners)
+		cfg.mu.Unlock()
 
 		if len(changes) > 0 {
 			fmt.Printf("[%s] 配置热更新: %s\n", name, e.Name)
 			for _, change := range changes {
 				fmt.Printf("[%s]   %s (已更新)\n", name, change.Key)
 			}
+			for _, fn := range listeners {
+				fn(changes)
+			}
 		}
-
-		cfg.snapshot = newSettings
 	})
 
 	fmt.Printf("[%s] 配置加载成功: %s\n", name, v.ConfigFileUsed())
@@ -280,7 +290,148 @@ func (c *Cfg) Name() string {
 	return c.name
 }
 
-// GetDuration 获取 Duration 类型配置（覆盖 viper 的方法以支持热更新）
+// OnChange 注册配置热更新回调（本地文件变更或远端配置中心推送均会触发）。
+func (c *Cfg) OnChange(fn func(changes []Change)) {
+	if fn == nil {
+		return
+	}
+	c.mu.Lock()
+	c.listeners = append(c.listeners, fn)
+	c.mu.Unlock()
+}
+
+// ApplyOverlay 将远端配置（如 r-nacos 推送的 TOML/YAML/JSON）原子校验并合并进当前配置。
+// 环境变量仍保持最高优先级（不会覆盖已注入的 Secret 环境变量）。
+func (c *Cfg) ApplyOverlay(format string, content []byte) ([]Change, error) {
+	if len(bytes.TrimSpace(content)) == 0 {
+		return nil, nil
+	}
+
+	normalized := strings.ToLower(strings.TrimSpace(format))
+	switch normalized {
+	case "", "toml":
+		normalized = "toml"
+	case "yml", "yaml":
+		normalized = "yaml"
+	case "json":
+		normalized = "json"
+	default:
+		return nil, fmt.Errorf("config: unsupported overlay format %q", format)
+	}
+
+	parsed := viper.New()
+	parsed.SetConfigType(normalized)
+	if err := parsed.ReadConfig(bytes.NewReader(content)); err != nil {
+		return nil, fmt.Errorf("config: parse %s overlay: %w", normalized, err)
+	}
+	overlay := parsed.AllSettings()
+
+	c.mu.Lock()
+	if err := c.MergeConfigMap(overlay); err != nil {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("config: merge %s overlay: %w", normalized, err)
+	}
+	newSettings := c.Viper.AllSettings()
+	changes := detectChanges("", c.snapshot, newSettings)
+	c.snapshot = newSettings
+	listeners := slices.Clone(c.listeners)
+	c.mu.Unlock()
+
+	if len(changes) > 0 {
+		for _, fn := range listeners {
+			fn(changes)
+		}
+	}
+	return changes, nil
+}
+
+// Get 并发安全地读取任意配置值。
+func (c *Cfg) Get(key string) any {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Viper.Get(key)
+}
+
+// GetString 并发安全地读取字符串配置。
+func (c *Cfg) GetString(key string) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Viper.GetString(key)
+}
+
+// GetBool 并发安全地读取布尔配置。
+func (c *Cfg) GetBool(key string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Viper.GetBool(key)
+}
+
+// GetInt 并发安全地读取整数配置。
+func (c *Cfg) GetInt(key string) int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Viper.GetInt(key)
+}
+
+// GetInt64 并发安全地读取 64 位整数配置。
+func (c *Cfg) GetInt64(key string) int64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Viper.GetInt64(key)
+}
+
+// GetFloat64 并发安全地读取浮点配置。
+func (c *Cfg) GetFloat64(key string) float64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Viper.GetFloat64(key)
+}
+
+// GetDuration 获取 Duration 类型配置（并发安全并支持热更新）。
 func (c *Cfg) GetDuration(key string) time.Duration {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.Viper.GetDuration(key)
+}
+
+// GetStringSlice 并发安全地读取字符串切片配置。
+func (c *Cfg) GetStringSlice(key string) []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Viper.GetStringSlice(key)
+}
+
+// GetStringMap 并发安全地读取字符串映射配置。
+func (c *Cfg) GetStringMap(key string) map[string]any {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Viper.GetStringMap(key)
+}
+
+// GetStringMapString 并发安全地读取字符串键值配置。
+func (c *Cfg) GetStringMapString(key string) map[string]string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Viper.GetStringMapString(key)
+}
+
+// IsSet 并发安全地判断配置键是否已设置。
+func (c *Cfg) IsSet(key string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Viper.IsSet(key)
+}
+
+// AllSettings 并发安全地返回当前全部配置副本。
+func (c *Cfg) AllSettings() map[string]any {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Viper.AllSettings()
+}
+
+// UnmarshalKey 并发安全地将子配置反序列化到结构体。
+func (c *Cfg) UnmarshalKey(key string, rawVal any, opts ...viper.DecoderConfigOption) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Viper.UnmarshalKey(key, rawVal, opts...)
 }

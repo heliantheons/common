@@ -21,8 +21,11 @@ type Config struct {
 	Version     string
 	Environment string
 	Level       string
-	AddSource   bool
-	Writer      io.Writer
+	// LevelVar optionally supplies a dynamic slog.LevelVar initialized from Level
+	// so callers can adjust log verbosity at runtime (e.g. via r-nacos config updates).
+	LevelVar  *slog.LevelVar
+	AddSource bool
+	Writer    io.Writer
 }
 
 // New creates an independent structured logger. It does not install a global
@@ -33,9 +36,15 @@ func New(cfg Config) (*slog.Logger, error) {
 		return nil, fmt.Errorf("log: service is required")
 	}
 
-	level, err := parseLevel(cfg.Level)
+	level, err := ParseLevel(cfg.Level)
 	if err != nil {
 		return nil, err
+	}
+
+	var leveler slog.Leveler = level
+	if cfg.LevelVar != nil {
+		cfg.LevelVar.Set(level)
+		leveler = cfg.LevelVar
 	}
 
 	writer := cfg.Writer
@@ -45,7 +54,7 @@ func New(cfg Config) (*slog.Logger, error) {
 
 	handler := slog.NewJSONHandler(writer, &slog.HandlerOptions{
 		AddSource: cfg.AddSource,
-		Level:     level,
+		Level:     leveler,
 		ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
 			switch attr.Key {
 			case slog.TimeKey:
@@ -67,6 +76,22 @@ func New(cfg Config) (*slog.Logger, error) {
 	}
 
 	return slog.New(&contextHandler{next: handler.WithAttrs(resourceAttrs)}), nil
+}
+
+// ParseLevel converts a textual log level ("debug", "info", "warn", "error") into slog.Level.
+func ParseLevel(value string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "info":
+		return slog.LevelInfo, nil
+	case "debug":
+		return slog.LevelDebug, nil
+	case "warn", "warning":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return 0, fmt.Errorf("log: unsupported level %q", value)
+	}
 }
 
 type contextHandler struct {
@@ -94,21 +119,6 @@ func (h *contextHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 
 func (h *contextHandler) WithGroup(name string) slog.Handler {
 	return &contextHandler{next: h.next.WithGroup(name)}
-}
-
-func parseLevel(value string) (slog.Level, error) {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "", "info":
-		return slog.LevelInfo, nil
-	case "debug":
-		return slog.LevelDebug, nil
-	case "warn", "warning":
-		return slog.LevelWarn, nil
-	case "error":
-		return slog.LevelError, nil
-	default:
-		return 0, fmt.Errorf("log: unsupported level %q", value)
-	}
 }
 
 func defaultValue(value, fallback string) string {

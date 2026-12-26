@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"testing"
 
 	"go.opentelemetry.io/otel/trace"
@@ -59,5 +60,36 @@ func TestNewRejectsInvalidConfiguration(t *testing.T) {
 	}
 	if _, err := commonlog.New(commonlog.Config{Service: "chaos", Level: "verbose"}); err == nil {
 		t.Fatal("New() error = nil, want level validation error")
+	}
+}
+
+func TestNewSupportsDynamicLevelVar(t *testing.T) {
+	var output bytes.Buffer
+	var levelVar slog.LevelVar
+
+	logger, err := commonlog.New(commonlog.Config{
+		Service:  "chaos",
+		Level:    "warn",
+		LevelVar: &levelVar,
+		Writer:   &output,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	logger.Info("suppressed")
+	if output.Len() != 0 {
+		t.Fatalf("expected info log to be suppressed at warn level, got %s", output.String())
+	}
+
+	nextLevel, err := commonlog.ParseLevel("debug")
+	if err != nil {
+		t.Fatalf("ParseLevel(debug) error = %v", err)
+	}
+	levelVar.Set(nextLevel)
+
+	logger.Debug("now visible")
+	if output.Len() == 0 {
+		t.Fatalf("expected debug log after LevelVar update")
 	}
 }
